@@ -20,6 +20,7 @@ Needed for big single-file uploads: TG_API_ID / TG_API_HASH (my.telegram.org).
 Run:  python3 tg_worker.py [--drain]
 """
 import concurrent.futures
+import http.client
 import json
 import os
 import random
@@ -43,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.3"
+VERSION = "3.4"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -59,6 +60,7 @@ def _env_int(name, default, lo=1, hi=64):
 DL_THREADS = _env_int("TG_DL_THREADS", 16, 1, 32)
 UPLOAD_PARALLEL = _env_int("TG_UPLOAD_PARALLEL", 12, 1, 32)
 UPLOAD_CONNS = _env_int("TG_UPLOAD_CONNS", 4, 1, 8)
+HLS_THREADS = _env_int("TG_HLS_THREADS", 32, 1, 64)
 
 
 def log(*args):
@@ -508,6 +510,51 @@ def _parse_media_playlist(text, base_url):
     return {"segments": segs, "init": init, "duration": dur}
 
 
+_tls = threading.local()
+
+
+def _drop_keepalive():
+    conns = getattr(_tls, "conns", None)
+    if conns:
+        for k in list(conns):
+            try:
+                conns[k].close()
+            except Exception:
+                pass
+        conns.clear()
+
+
+def _http_get_keepalive(url, timeout=60):
+    """GET with a per-thread persistent connection (HLS has hundreds of segments)."""
+    u = urllib.parse.urlsplit(url)
+    conns = getattr(_tls, "conns", None)
+    if conns is None:
+        conns = {}
+        _tls.conns = conns
+    c = conns.get(u.netloc)
+    if c is None:
+        if u.scheme == "https":
+            c = http.client.HTTPSConnection(u.netloc, timeout=timeout)
+        else:
+            c = http.client.HTTPConnection(u.netloc, timeout=timeout)
+        conns[u.netloc] = c
+    path = u.path + ("?" + u.query if u.query else "")
+    c.request("GET", path, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*", "Connection": "keep-alive"})
+    r = c.getresponse()
+    try:
+        data = r.read()
+        status = r.status
+        clen = r.getheader("Content-Length")
+    finally:
+        if r.will_close:
+            try:
+                c.close()
+            except Exception:
+                pass
+            conns.pop(u.netloc, None)
+    return status, clen, data
+
+
 def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
     paths = [os.path.join(workdir, f"{prefix}_{i:05d}.part") for i in range(len(urls))]
     state = {"done": 0, "last": 0.0}
@@ -539,12 +586,10 @@ def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
             if abort.is_set():
                 return
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    if r.status != 200:
-                        raise RuntimeError(f"HTTP {r.status}")
-                    expected = int(r.headers.get("Content-Length") or 0)
-                    data = r.read()
+                status, clen, data = _http_get_keepalive(url, timeout=60)
+                if status != 200:
+                    raise RuntimeError(f"HTTP {status}")
+                expected = int(clen or 0)
                 if not data or (expected and len(data) != expected):
                     raise RuntimeError(f"short segment {len(data)}/{expected}")
                 tmp = dest + ".tmp"
@@ -555,6 +600,7 @@ def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
                 return
             except Exception as e:
                 err = e
+                _drop_keepalive()
                 if abort.is_set():
                     return
                 if attempt < 3:
@@ -658,7 +704,7 @@ def _hls_parallel_direct(job, master_url, max_height, workdir):
     Returns output path, or None when the playlist shape is unsupported."""
     title = esc((job.get("title") or "")[:200])
     last_err = None
-    for attempt_idx, threads in enumerate((DL_THREADS, 4)):
+    for attempt_idx, threads in enumerate((HLS_THREADS, max(8, HLS_THREADS // 2))):
         try:
             parsed = _hls_pick_playlists(master_url, max_height)
             if parsed is None:
@@ -692,7 +738,7 @@ def _hls_parallel_direct(job, master_url, max_height, workdir):
 
                 if attempt_idx == 0:
                     set_status(job, f"⬇️ Аудиодорожка: <b>{title}</b>…")
-                a_threads = max(2, min(threads, 8))
+                a_threads = max(2, min(threads, 16))
                 a_paths = _download_segments(a_pl["segments"], workdir, "a", threads=a_threads, on_progress=prog_a)
                 a_ext = ".mp4" if a_pl["init"] else ".ts"
                 a_stream = os.path.join(workdir, "a_stream" + a_ext)
