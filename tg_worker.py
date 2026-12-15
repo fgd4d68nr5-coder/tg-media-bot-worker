@@ -272,7 +272,11 @@ def http_download(url, dest, on_bytes=None, timeout=90):
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"HTTP {e.code} on {url.split('?')[0][:140]} ({e.reason})") from None
+        try:
+            body = e.read().decode("utf-8", "replace")[:160]
+        except Exception:
+            body = ""
+        raise RuntimeError(f"HTTP {e.code} on {url.split('?')[0][:140]} ({e.reason}) {body}") from None
     with resp as r, open(dest, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
         got = 0
@@ -297,7 +301,15 @@ class _NoRangeSupport(Exception):
 
 def _range_download(url, dest, start, end, on_chunk=None, timeout=90, should_stop=None):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": f"bytes={start}-{end}"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", "replace")[:160]
+        except Exception:
+            body = ""
+        raise RuntimeError(f"range {start}-{end}: HTTP {e.code} {body}") from None
+    with resp as r:
         if r.status == 200:
             # server ignored Range and sends the whole file from byte 0 — never write that into a segment
             raise _NoRangeSupport("server ignored Range (HTTP 200)")
@@ -402,7 +414,9 @@ def http_download_parallel(url, dest, size=None, on_bytes=None, threads=8):
         return http_download(url, dest, on_bytes)
     failed = [f"{ranges[i][0]}-{ranges[i][1]}: {failures[i]}" for i in range(len(ranges)) if failures[i]]
     if failed:
-        raise RuntimeError("range download failed: " + failed[0][:220])
+        # Parallel ranges can be refused (403 / resets) while a plain stream works — try it before giving up.
+        log("range download failed, retrying as single stream:", failed[0][:200])
+        return http_download(url, dest, on_bytes)
     if on_bytes:
         on_bytes(size, size)
     return dest
@@ -914,6 +928,8 @@ def download_youtube(job, workdir):
     vpath = os.path.join(workdir, "video.mp4")
     apath = os.path.join(workdir, "audio.m4a")
     last_err = None
+    video_done = False
+    audio_done = False
     for attempt in range(3):
         set_status(job, f"🔎 Ищу поток: <b>{esc((job.get('title') or '')[:150])}</b>…")
         try:
@@ -931,8 +947,9 @@ def download_youtube(job, workdir):
 
             t0 = time.time()
             v_size = info.get("video_size")
-            v_ready = bool(v_size and os.path.exists(vpath) and os.path.getsize(vpath) == v_size)
+            v_ready = bool(video_done and v_size and os.path.exists(vpath) and os.path.getsize(vpath) == v_size)
             if not v_ready:
+                video_done = False
                 set_status(job, f"⬇️ Скачиваю видео ({info.get('height', '?')}p)…")
                 http_download_parallel(
                     info["video_url"], vpath, v_size,
@@ -942,18 +959,21 @@ def download_youtube(job, workdir):
                     ),
                     threads=8,
                 )
+                video_done = True
                 log(f"video downloaded in {time.time() - t0:.1f}s", os.path.getsize(vpath), "bytes")
             else:
                 log("video already downloaded in a previous attempt, reusing")
             set_status(job, "⬇️ Скачиваю аудиодорожку…")
             a_size = info.get("audio_size")
-            a_ready = bool(a_size and os.path.exists(apath) and os.path.getsize(apath) == a_size)
+            a_ready = bool(audio_done and a_size and os.path.exists(apath) and os.path.getsize(apath) == a_size)
             if not a_ready:
+                audio_done = False
                 http_download_parallel(
                     info["audio_url"], apath, a_size,
                     lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"),
                     threads=4,
                 )
+                audio_done = True
             set_status(job, "🔗 Собираю видео…")
             run_ffmpeg(["-i", vpath, "-i", apath, "-c", "copy", "-movflags", "+faststart", "-y", out])
             return out, False
