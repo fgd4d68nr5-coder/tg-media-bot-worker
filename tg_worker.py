@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.6"
+VERSION = "3.7"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -58,8 +58,8 @@ def _env_int(name, default, lo=1, hi=64):
 
 
 DL_THREADS = _env_int("TG_DL_THREADS", 16, 1, 32)
-UPLOAD_PARALLEL = _env_int("TG_UPLOAD_PARALLEL", 12, 1, 32)
-UPLOAD_CONNS = _env_int("TG_UPLOAD_CONNS", 4, 1, 8)
+UPLOAD_PARALLEL = _env_int("TG_UPLOAD_PARALLEL", 16, 1, 32)
+UPLOAD_CONNS = _env_int("TG_UPLOAD_CONNS", 6, 1, 8)
 HLS_THREADS = _env_int("TG_HLS_THREADS", 32, 1, 64)
 
 
@@ -1052,7 +1052,7 @@ def download_youtube(job, workdir):
                         job,
                         f"⬇️ Видео… {g // 1048576} МБ" + (f" / {t // 1048576} МБ" if t else ""),
                     ),
-                    threads=8,
+                    threads=12,
                 )
                 video_done = True
                 log(f"video downloaded in {time.time() - t0:.1f}s", os.path.getsize(vpath), "bytes")
@@ -1066,7 +1066,7 @@ def download_youtube(job, workdir):
                 http_download_parallel(
                     info["audio_url"], apath, a_size,
                     lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"),
-                    threads=4,
+                    threads=6,
                 )
                 audio_done = True
             set_status(job, "🔗 Собираю видео…")
