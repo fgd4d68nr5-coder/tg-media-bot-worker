@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.7"
+VERSION = "3.8"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -58,8 +58,8 @@ def _env_int(name, default, lo=1, hi=64):
 
 
 DL_THREADS = _env_int("TG_DL_THREADS", 16, 1, 32)
-UPLOAD_PARALLEL = _env_int("TG_UPLOAD_PARALLEL", 16, 1, 32)
-UPLOAD_CONNS = _env_int("TG_UPLOAD_CONNS", 6, 1, 8)
+UPLOAD_PARALLEL = _env_int("TG_UPLOAD_PARALLEL", 12, 1, 32)
+UPLOAD_CONNS = _env_int("TG_UPLOAD_CONNS", 4, 1, 8)
 HLS_THREADS = _env_int("TG_HLS_THREADS", 32, 1, 64)
 
 
