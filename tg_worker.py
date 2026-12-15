@@ -43,7 +43,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.2"
+VERSION = "3.3"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -58,6 +58,7 @@ def _env_int(name, default, lo=1, hi=64):
 
 DL_THREADS = _env_int("TG_DL_THREADS", 16, 1, 32)
 UPLOAD_PARALLEL = _env_int("TG_UPLOAD_PARALLEL", 12, 1, 32)
+UPLOAD_CONNS = _env_int("TG_UPLOAD_CONNS", 4, 1, 8)
 
 
 def log(*args):
@@ -513,11 +514,26 @@ def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
     lock = threading.Lock()
     abort = threading.Event()
 
+    def report_done():
+        report = None
+        with lock:
+            state["done"] += 1
+            now = time.time()
+            if on_progress and (now - state["last"] > 2.5 or state["done"] == len(urls)):
+                state["last"] = now
+                report = (state["done"], len(urls))
+        if report:
+            on_progress(*report)  # outside the lock
+
     def work(i):
         if abort.is_set():
             return
         url = urls[i]
         dest = paths[i]
+        if os.path.exists(dest) and os.path.getsize(dest) > 0:
+            # already fetched by a previous attempt — reuse
+            report_done()
+            return
         err = None
         for attempt in range(4):
             if abort.is_set():
@@ -531,20 +547,16 @@ def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
                     data = r.read()
                 if not data or (expected and len(data) != expected):
                     raise RuntimeError(f"short segment {len(data)}/{expected}")
-                with open(dest, "wb") as f:
+                tmp = dest + ".tmp"
+                with open(tmp, "wb") as f:
                     f.write(data)
-                report = None
-                with lock:
-                    state["done"] += 1
-                    now = time.time()
-                    if on_progress and (now - state["last"] > 2.5 or state["done"] == len(urls)):
-                        state["last"] = now
-                        report = (state["done"], len(urls))
-                if report:
-                    on_progress(*report)  # outside the lock
+                os.replace(tmp, dest)
+                report_done()
                 return
             except Exception as e:
                 err = e
+                if abort.is_set():
+                    return
                 if attempt < 3:
                     time.sleep(0.5 + attempt * 0.7)
         failure[0] = f"segment {i}: {err}"
@@ -558,29 +570,32 @@ def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
     return paths
 
 
-def _concat_parts(paths, out, init_path=None):
+def _concat_parts(paths, out, init_path=None, keep=False):
     with open(out, "wb") as o:
         if init_path and os.path.exists(init_path):
             with open(init_path, "rb") as f:
                 shutil.copyfileobj(f, o, 1024 * 1024)
-            try:
-                os.remove(init_path)
-            except OSError:
-                pass
+            if not keep:
+                try:
+                    os.remove(init_path)
+                except OSError:
+                    pass
         for p in paths:
             with open(p, "rb") as f:
                 shutil.copyfileobj(f, o, 1024 * 1024)
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+            if not keep:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
     return out
 
 
-def _cleanup_workdir_tmp(workdir):
+def _cleanup_workdir_tmp(workdir, keep_parts=False):
     try:
         for name in os.listdir(workdir):
-            if name.endswith(".part") or name.startswith("v_stream") or name.startswith("a_stream") \
+            is_part = name.endswith(".part") or name.endswith(".part.tmp")
+            if (is_part and not keep_parts) or name.startswith("v_stream") or name.startswith("a_stream") \
                     or name == "master.m3u8" or name == "source.mp4":
                 try:
                     os.remove(os.path.join(workdir, name))
@@ -590,15 +605,13 @@ def _cleanup_workdir_tmp(workdir):
         pass
 
 
-def _hls_parallel_direct(job, master_url, max_height, workdir):
-    """Parallel HLS download: pick best variant <= max_height, pull the video
-    playlist and the default audio playlist, download all segments with a
-    thread pool, concat and remux with ffmpeg -c copy.
-    Returns output path, or None when the playlist shape is unsupported."""
+def _hls_pick_playlists(master_url, max_height):
+    """Fetches the master + media playlists and picks the variant and default
+    audio track. Returns (pick, video_playlist, audio_playlist_or_None) or None
+    when the playlist shape is unsupported."""
     text = _http_get_text(master_url)
     if "#EXTM3U" not in text:
         raise RuntimeError("direct master is not an m3u8 playlist")
-
     variants, audio_media = _parse_hls_master(text, master_url)
     if variants:
         cands = [v for v in variants if not max_height or not v["h"] or v["h"] <= max_height]
@@ -612,9 +625,8 @@ def _hls_parallel_direct(job, master_url, max_height, workdir):
             return (v["h"], 1 if ok_default else 0, v["bw"])
 
         pick = max(cands, key=score)
-        getext = _http_get_text
         v_url = pick["url"]
-        v_pl = _parse_media_playlist(getext(v_url), v_url)
+        v_pl = _parse_media_playlist(_http_get_text(v_url), v_url)
         if v_pl is None:
             return None
         a_pl = None
@@ -623,7 +635,7 @@ def _hls_parallel_direct(job, master_url, max_height, workdir):
             if not grp:
                 return None
             a = next((x for x in grp if x.get("DEFAULT") == "YES"), grp[0])
-            a_pl = _parse_media_playlist(getext(a["url"]), a["url"])
+            a_pl = _parse_media_playlist(_http_get_text(a["url"]), a["url"])
             if a_pl is None:
                 return None
     else:
@@ -632,52 +644,82 @@ def _hls_parallel_direct(job, master_url, max_height, workdir):
             return None
         a_pl = None
         pick = {"h": 0}
+    return pick, v_pl, a_pl
 
-    title = esc(job.get("title"))
-    qlabel = f" {pick['h']}p" if pick.get("h") else ""
-    t0 = time.time()
 
-    def prog_v(done, total):
-        set_status(job, f"⬇️ Скачиваю поток{qlabel}: <b>{title}</b>… {int(done * 100 / total)}%")
+def _hls_parallel_direct(job, master_url, max_height, workdir):
+    """Parallel HLS download: pick best variant <= max_height, pull the video
+    playlist and the default audio playlist, download all segments with a
+    thread pool, concat and remux with ffmpeg -c copy.
 
-    set_status(job, f"⬇️ Скачиваю поток{qlabel}: <b>{title}</b>…")
-    v_paths = _download_segments(v_pl["segments"], workdir, "v", threads=DL_THREADS, on_progress=prog_v)
+    Two attempts: first with DL_THREADS, then with 4 threads after re-fetching
+    the playlists (fresh CDN tokens). Segments finished by the first attempt
+    are reused, only the missing ones are downloaded again.
+    Returns output path, or None when the playlist shape is unsupported."""
+    title = esc((job.get("title") or "")[:200])
+    last_err = None
+    for attempt_idx, threads in enumerate((DL_THREADS, 4)):
+        try:
+            parsed = _hls_pick_playlists(master_url, max_height)
+            if parsed is None:
+                return None
+            pick, v_pl, a_pl = parsed
+            qlabel = f" {pick['h']}p" if pick.get("h") else ""
+            t0 = time.time()
 
-    v_ext = ".mp4" if v_pl["init"] else ".ts"
-    v_stream = os.path.join(workdir, "v_stream" + v_ext)
-    v_init = None
-    if v_pl["init"]:
-        v_init = os.path.join(workdir, "v_init.part")
-        http_download(v_pl["init"], v_init)
-    _concat_parts(v_paths, v_stream, v_init)
+            def prog_v(done, total):
+                set_status(job, f"⬇️ Скачиваю поток{qlabel}: <b>{title}</b>… {int(done * 100 / total)}%")
 
-    a_stream = None
-    if a_pl:
-        def prog_a(done, total):
-            set_status(job, f"⬇️ Аудиодорожка: <b>{title}</b>… {int(done * 100 / total)}%")
+            if attempt_idx == 0:
+                set_status(job, f"⬇️ Скачиваю поток{qlabel}: <b>{title}</b>…")
+            log(f"hls parallel: {len(v_pl['segments'])} video segments, threads={threads}, attempt={attempt_idx + 1}")
+            v_paths = _download_segments(v_pl["segments"], workdir, "v", threads=threads, on_progress=prog_v)
 
-        set_status(job, f"⬇️ Аудиодорожка: <b>{title}</b>…")
-        a_paths = _download_segments(a_pl["segments"], workdir, "a", threads=8, on_progress=prog_a)
-        a_ext = ".mp4" if a_pl["init"] else ".ts"
-        a_stream = os.path.join(workdir, "a_stream" + a_ext)
-        a_init = None
-        if a_pl["init"]:
-            a_init = os.path.join(workdir, "a_init.part")
-            http_download(a_pl["init"], a_init)
-        _concat_parts(a_paths, a_stream, a_init)
+            v_ext = ".mp4" if v_pl["init"] else ".ts"
+            v_stream = os.path.join(workdir, "v_stream" + v_ext)
+            v_init = None
+            if v_pl["init"]:
+                v_init = os.path.join(workdir, "v_init.part")
+                http_download(v_pl["init"], v_init)
+            # keep=True: parts stay on disk until the whole download succeeds,
+            # so a retry only fetches what is still missing
+            _concat_parts(v_paths, v_stream, v_init, keep=True)
 
-    out = os.path.join(workdir, "source.mp4")
-    set_status(job, f"🔗 Собираю видео: <b>{title}</b>…")
-    if a_stream:
-        run_ffmpeg(["-i", v_stream, "-i", a_stream, "-map", "0:v:0", "-map", "1:a:0",
-                    "-c", "copy", "-movflags", "+faststart", "-y", out])
-    else:
-        run_ffmpeg(["-i", v_stream, "-c", "copy", "-movflags", "+faststart", "-y", out])
-    if os.path.exists(out) and os.path.getsize(out) > 0:
-        log(f"hls parallel done: {len(v_pl['segments'])} segments, audio segments "
-            f"{len(a_pl['segments']) if a_pl else 0}, {os.path.getsize(out)} bytes in {time.time() - t0:.1f}s")
-        return out
-    return None
+            a_stream = None
+            if a_pl:
+                def prog_a(done, total):
+                    set_status(job, f"⬇️ Аудиодорожка: <b>{title}</b>… {int(done * 100 / total)}%")
+
+                if attempt_idx == 0:
+                    set_status(job, f"⬇️ Аудиодорожка: <b>{title}</b>…")
+                a_threads = max(2, min(threads, 8))
+                a_paths = _download_segments(a_pl["segments"], workdir, "a", threads=a_threads, on_progress=prog_a)
+                a_ext = ".mp4" if a_pl["init"] else ".ts"
+                a_stream = os.path.join(workdir, "a_stream" + a_ext)
+                a_init = None
+                if a_pl["init"]:
+                    a_init = os.path.join(workdir, "a_init.part")
+                    http_download(a_pl["init"], a_init)
+                _concat_parts(a_paths, a_stream, a_init, keep=True)
+
+            out = os.path.join(workdir, "source.mp4")
+            set_status(job, f"🔗 Собираю видео: <b>{title}</b>…")
+            if a_stream:
+                run_ffmpeg(["-i", v_stream, "-i", a_stream, "-map", "0:v:0", "-map", "1:a:0",
+                            "-c", "copy", "-movflags", "+faststart", "-y", out])
+            else:
+                run_ffmpeg(["-i", v_stream, "-c", "copy", "-movflags", "+faststart", "-y", out])
+            if os.path.exists(out) and os.path.getsize(out) > 0:
+                log(f"hls parallel done: {len(v_pl['segments'])} video segments, audio segments "
+                    f"{len(a_pl['segments']) if a_pl else 0}, {os.path.getsize(out)} bytes in {time.time() - t0:.1f}s")
+                return out
+            return None
+        except Exception as e:
+            last_err = e
+            log(f"hls parallel attempt {attempt_idx + 1} failed (threads={threads}):", repr(e)[:200])
+            # drop stream files and source.mp4 but keep the .part segments for reuse
+            _cleanup_workdir_tmp(workdir, keep_parts=True)
+    raise RuntimeError(f"parallel: {last_err}")
 
 
 def prepare_direct_master(direct_url, max_height, workdir):
@@ -732,7 +774,7 @@ def prepare_direct_master(direct_url, max_height, workdir):
 
 def download_hls(job, workdir):
     out = os.path.join(workdir, "source.mp4")
-    set_status(job, f"⬇️ Скачиваю поток: <b>{esc(job.get('title'))}</b>…")
+    set_status(job, f"⬇️ Скачиваю поток: <b>{esc((job.get('title') or '')[:150])}</b>…")
 
     attempts = []
     if job.get("directUrl"):
@@ -755,9 +797,13 @@ def download_hls(job, workdir):
                     return res, False
                 _cleanup_workdir_tmp(workdir)
                 master = prepare_direct_master(url, mh, workdir)
-                run_ffmpeg(["-http_persistent", "0", "-i", master, "-c", "copy", "-movflags", "+faststart", "-y", out])
+                # ffmpeg >= 7 restricts protocols for a locally-read HLS playlist
+                # (default whitelist is file,crypto,data) — allow HTTPS segments explicitly.
+                run_ffmpeg(["-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+                            "-http_persistent", "0", "-i", master, "-c", "copy", "-movflags", "+faststart", "-y", out])
             else:
-                run_ffmpeg(["-http_persistent", "0", "-i", url, "-c", "copy", "-movflags", "+faststart", "-y", out])
+                run_ffmpeg(["-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+                            "-http_persistent", "0", "-i", url, "-c", "copy", "-movflags", "+faststart", "-y", out])
             if os.path.exists(out) and os.path.getsize(out) > 0:
                 log("hls download via", kind, os.path.getsize(out), "bytes")
                 return out, False
@@ -766,7 +812,7 @@ def download_hls(job, workdir):
             log(f"hls via {kind} failed:", repr(e)[:220])
             if kind == "proxy":
                 break
-    raise RuntimeError(f"ffmpeg: {last_err}")
+    raise RuntimeError(f"hls: {last_err}")
 
 
 # ---------------------------------------------------------------------------
@@ -1086,6 +1132,7 @@ def upload_mtproto(job, path, audio_only, title):
 
     async def run():
         client = None
+        extra_clients = []
         try:
             if saved_session:
                 try:
@@ -1118,13 +1165,33 @@ def upload_mtproto(job, path, audio_only, title):
                     await start_fresh(client)
                     need_save = True
 
+            sess_str = client.session.save()
             if need_save:
                 try:
-                    sess_str = client.session.save()
                     await asyncio.to_thread(app_api, "tgset", {"session": sess_str})
                     log("tg session saved")
                 except Exception as e:
                     log("tgset failed:", str(e)[:140])
+
+            # Extra connections on the same saved session: Telegram allows several
+            # parallel connections per auth key (official clients upload this way).
+            if UPLOAD_CONNS > 1:
+                for _ in range(UPLOAD_CONNS - 1):
+                    try:
+                        extra_clients.append(make_client(StringSession(sess_str)))
+                    except Exception as e:
+                        log("extra upload conn create failed:", repr(e)[:100])
+                if extra_clients:
+                    results = await asyncio.gather(*[c.connect() for c in extra_clients], return_exceptions=True)
+                    alive = []
+                    for c, r in zip(extra_clients, results):
+                        if isinstance(r, Exception) or not c.is_connected():
+                            log("extra upload conn failed:", str(r)[:100])
+                        else:
+                            alive.append(c)
+                    extra_clients[:] = alive
+            conns = [client] + extra_clients
+            log(f"upload connections: {len(conns)}")
 
             state = {"done": 0}
 
@@ -1143,7 +1210,7 @@ def upload_mtproto(job, path, audio_only, title):
             abort = asyncio.Event()
             errors_list = []
 
-            async def uploader():
+            async def uploader(conn):
                 f = open(path, "rb")
                 try:
                     while not abort.is_set():
@@ -1159,9 +1226,9 @@ def upload_mtproto(job, path, audio_only, title):
                         while attempt < 4 and floods < 4 and not abort.is_set():
                             try:
                                 if is_big:
-                                    res = await client(SaveBigFilePartRequest(file_id, idx, parts, data))
+                                    res = await conn(SaveBigFilePartRequest(file_id, idx, parts, data))
                                 else:
-                                    res = await client(SaveFilePartRequest(file_id, idx, data))
+                                    res = await conn(SaveFilePartRequest(file_id, idx, data))
                                 if not res:
                                     raise RuntimeError("part rejected by server")
                                 state["done"] += len(data)
@@ -1175,6 +1242,12 @@ def upload_mtproto(job, path, audio_only, title):
                             except Exception as e:
                                 attempt += 1
                                 log("part", idx, "retry:", type(e).__name__, str(e)[:110])
+                                if conn is not client and not conn.is_connected():
+                                    try:
+                                        await conn.connect()
+                                        log("upload conn reconnected")
+                                    except Exception as re:
+                                        log("upload conn reconnect failed:", str(re)[:100])
                                 if attempt < 4:
                                     await asyncio.sleep(1 + attempt)
                         if not ok:
@@ -1186,7 +1259,10 @@ def upload_mtproto(job, path, audio_only, title):
 
             t0 = time.time()
             pt = asyncio.create_task(progress())
-            tasks = [asyncio.create_task(uploader()) for _ in range(max(1, min(UPLOAD_PARALLEL, parts)))]
+            if len(conns) > 1:
+                tasks = [asyncio.create_task(uploader(c)) for c in conns]
+            else:
+                tasks = [asyncio.create_task(uploader(client)) for _ in range(max(1, min(UPLOAD_PARALLEL, parts)))]
             try:
                 await asyncio.gather(*tasks)
             finally:
@@ -1229,9 +1305,9 @@ def upload_mtproto(job, path, audio_only, title):
                     await asyncio.sleep(2 + attempt)
             log(f"mtproto message sent in {time.time() - ts:.1f}s")
         finally:
-            if client is not None:
+            for c in ([client] if client is not None else []) + extra_clients:
                 try:
-                    await client.disconnect()
+                    await c.disconnect()
                 except Exception:
                     pass
 
