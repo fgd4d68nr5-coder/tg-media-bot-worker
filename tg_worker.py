@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.5"
+VERSION = "3.6"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -828,7 +828,8 @@ def download_hls(job, workdir):
     attempts.append(("proxy", job.get("url"), 0))
 
     last_err = None
-    for kind, url, mh in attempts:
+    for round_idx in range(2):
+      for kind, url, mh in attempts:
         if not url:
             continue
         try:
@@ -856,8 +857,10 @@ def download_hls(job, workdir):
         except Exception as e:
             last_err = e
             log(f"hls via {kind} failed:", repr(e)[:220])
-            if kind == "proxy":
-                break
+      if round_idx == 0:
+          # CDN/DNS hiccups: give the whole direct->proxy chain one more try
+          log("hls retry round 2 after 3s:", repr(last_err)[:160])
+          time.sleep(3)
     raise RuntimeError(f"hls: {last_err}")
 
 
