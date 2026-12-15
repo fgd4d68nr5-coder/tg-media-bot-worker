@@ -394,31 +394,39 @@ def resolve_youtube(job):
 
 
 def download_youtube(job, workdir):
-    set_status(job, f"🔎 Ищу поток: <b>{esc(job.get('title'))}</b>…")
-    info = resolve_youtube(job)
-
-    if info.get("audio_only"):
-        out = os.path.join(workdir, "audio.m4a")
-        http_download(info["audio_url"], out, lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"))
-        return out, True
-
-    vpath = os.path.join(workdir, "video.mp4")
-    apath = os.path.join(workdir, "audio.m4a")
-    set_status(job, f"⬇️ Скачиваю видео ({info.get('height', '?')}p)…")
-    http_download(
-        info["video_url"],
-        vpath,
-        lambda g, t: set_status(
-            job,
-            f"⬇️ Видео… {g // 1048576} МБ" + (f" / {t // 1048576} МБ" if t else ""),
-        ),
-    )
-    set_status(job, "⬇️ Скачиваю аудиодорожку…")
-    http_download(info["audio_url"], apath)
     out = os.path.join(workdir, "source.mp4")
-    set_status(job, "🔗 Собираю видео…")
-    run_ffmpeg(["-i", vpath, "-i", apath, "-c", "copy", "-movflags", "+faststart", "-y", out])
-    return out, False
+    last_err = None
+    for attempt in range(3):
+        set_status(job, f"🔎 Ищу поток: <b>{esc(job.get('title'))}</b>…")
+        try:
+            info = resolve_youtube(job)
+
+            if info.get("audio_only"):
+                apath0 = os.path.join(workdir, "audio.m4a")
+                http_download(info["audio_url"], apath0, lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"))
+                return apath0, True
+
+            vpath = os.path.join(workdir, "video.mp4")
+            apath = os.path.join(workdir, "audio.m4a")
+            set_status(job, f"⬇️ Скачиваю видео ({info.get('height', '?')}p)…")
+            http_download(
+                info["video_url"],
+                vpath,
+                lambda g, t: set_status(
+                    job,
+                    f"⬇️ Видео… {g // 1048576} МБ" + (f" / {t // 1048576} МБ" if t else ""),
+                ),
+            )
+            set_status(job, "⬇️ Скачиваю аудиодорожку…")
+            http_download(info["audio_url"], apath)
+            set_status(job, "🔗 Собираю видео…")
+            run_ffmpeg(["-i", vpath, "-i", apath, "-c", "copy", "-movflags", "+faststart", "-y", out])
+            return out, False
+        except Exception as e:
+            last_err = e
+            log(f"youtube attempt {attempt + 1} failed:", repr(e)[:220])
+            time.sleep(2)
+    raise RuntimeError(f"youtube: {last_err}")
 
 
 def download_direct(job, workdir):
