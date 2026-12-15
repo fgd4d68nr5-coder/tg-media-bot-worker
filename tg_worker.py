@@ -444,21 +444,39 @@ def tg_caption(title):
     return f"<b>{esc(title)}</b>"[:1000]
 
 
+def ensure_telethon():
+    """Import telethon, installing it into a local target dir if missing
+    (GitHub runner Python is PEP 668 externally-managed, so use --target)."""
+    try:
+        import telethon  # noqa: F401
+        return
+    except ImportError:
+        pass
+    target = os.path.join(BASE_DIR, ".pylibs")
+    os.makedirs(target, exist_ok=True)
+    if target not in sys.path:
+        sys.path.insert(0, target)
+    try:
+        import telethon  # noqa: F401
+        return
+    except ImportError:
+        log("installing telethon into", target)
+        p = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+             "--target", target, "telethon"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=240,
+        )
+        log("pip rc:", p.returncode, (p.stdout or "").strip()[-200:])
+        if p.returncode != 0:
+            raise RuntimeError(f"pip install telethon failed: {(p.stdout or '')[-200:]}")
+
+
 def upload_mtproto(job, path, audio_only, title):
     """Upload the whole file via MTProto (Telethon + bot token), up to 2 GB."""
-    try:
-        from telethon import TelegramClient
-        from telethon.sessions import StringSession
-        from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
-    except ImportError:
-        log("installing telethon…")
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "telethon"],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=240,
-        )
-        from telethon import TelegramClient
-        from telethon.sessions import StringSession
-        from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
+    ensure_telethon()
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
     import asyncio
 
     try:
