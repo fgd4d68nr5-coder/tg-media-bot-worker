@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.4"
+VERSION = "3.5"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -1306,7 +1306,10 @@ def upload_mtproto(job, path, audio_only, title):
             t0 = time.time()
             pt = asyncio.create_task(progress())
             if len(conns) > 1:
-                tasks = [asyncio.create_task(uploader(c)) for c in conns]
+                # combine several TCP connections with pipelining: spread UPLOAD_PARALLEL
+                # concurrent part requests round-robin over the connections
+                n_tasks = max(UPLOAD_PARALLEL, len(conns))
+                tasks = [asyncio.create_task(uploader(conns[i % len(conns)])) for i in range(min(n_tasks, parts))]
             else:
                 tasks = [asyncio.create_task(uploader(client)) for _ in range(max(1, min(UPLOAD_PARALLEL, parts)))]
             try:
