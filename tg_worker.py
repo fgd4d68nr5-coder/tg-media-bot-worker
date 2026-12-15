@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -222,7 +223,11 @@ def probe_dims(path):
 
 def http_download(url, dest, on_bytes=None, timeout=90):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP {e.code} on {url.split('?')[0][:140]} ({e.reason})") from None
+    with resp as r, open(dest, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
         got = 0
         last = 0.0
@@ -384,7 +389,7 @@ def resolve_youtube(job):
                 "height": pick["h"],
             }
         except Exception as e:
-            last_err = e
+            last_err = f"{type(e).__name__}: {str(e)[:180]}"
     raise RuntimeError(f"Invidious: {last_err}")
 
 
@@ -546,6 +551,8 @@ def process(job):
         app_api("done", {"id": job.get("id"), "status": "done"})
     except Exception as e:
         log("job failed:", repr(e))
+        for line in traceback.format_exc().splitlines()[-8:]:
+            log("  ", line)
         set_status(job, f"❌ Не удалось скачать: {esc(str(e))[:350]}")
         try:
             app_api("done", {"id": job.get("id"), "status": "error", "error": str(e)[:300]})
