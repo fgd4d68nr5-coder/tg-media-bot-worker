@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TG Media Bot — download worker (standard library only).
+TG Media Bot — download worker v3 (standard library + optional Telethon).
 
-Polls the bot queue (/api/worker), downloads YouTube videos (via Invidious proxy
-streams) or HLS streams (LordFilm / LordSerial through the bot's signed proxy),
-splits files into <=48 MB parts with ffmpeg and uploads them to Telegram via
-the Bot API (Bot API upload limit is 50 MB per file).
+- Polls the bot queue (/api/worker), downloads YouTube videos (Invidious proxy
+  streams) or HLS streams (LordFilm / LordSerial — direct CDN or via the bot's
+  signed proxy) and uploads the WHOLE file to Telegram:
+  * files <= 48 MB -> Telegram Bot API (sendVideo / sendAudio / sendDocument)
+  * files >  48 MB -> MTProto upload (Telethon, bot token) up to 2 GB, one file
 
-Run:  start_worker.bat   (Windows)  or  python tg_worker.py
-Config: worker_config.json next to this file (APP_URL, WORKER_SECRET, BOT_TOKEN).
+Needed for big single-file uploads: TG_API_ID / TG_API_HASH (my.telegram.org).
+Run:  python3 tg_worker.py [--drain]
 """
 import json
 import os
@@ -31,9 +32,9 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2.0"
-LIMIT = 48 * 1024 * 1024          # target part size
-TG_LIMIT = 50 * 1024 * 1024       # Bot API upload limit
+VERSION = "3.0"
+BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
+MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
 
 def log(*args):
@@ -45,6 +46,8 @@ def load_config():
         "APP_URL": os.environ.get("APP_URL", "").rstrip("/"),
         "WORKER_SECRET": os.environ.get("WORKER_SECRET", ""),
         "BOT_TOKEN": os.environ.get("BOT_TOKEN", ""),
+        "TG_API_ID": os.environ.get("TG_API_ID", ""),
+        "TG_API_HASH": os.environ.get("TG_API_HASH", ""),
         "INVIDIOUS_API_URLS": os.environ.get("INVIDIOUS_API_URLS", "https://yt.chocolatemoo53.com"),
         "FFMPEG": os.environ.get("FFMPEG", "ffmpeg"),
         "FFPROBE": os.environ.get("FFPROBE", "ffprobe"),
@@ -88,7 +91,7 @@ def app_api(action, payload=None, timeout=45):
 
 
 # ---------------------------------------------------------------------------
-# Telegram helpers
+# Telegram helpers (Bot API for small files + status messages)
 # ---------------------------------------------------------------------------
 
 def esc(text):
@@ -122,7 +125,7 @@ def set_status(job, text):
     })
 
 
-def send_file(job, method, path, caption, field="video", mime="video/mp4", extra=None):
+def send_file_botapi(job, method, path, caption, field="video", mime="video/mp4", extra=None):
     boundary = "----tgworker" + uuid.uuid4().hex
     fields = {"chat_id": str(job["chatId"]), "caption": caption[:1024], "parse_mode": "HTML"}
     if extra:
@@ -183,19 +186,34 @@ def run_ffmpeg(args, timeout=None):
         raise RuntimeError((p.stderr or "").strip()[-500:] or f"ffmpeg exit {p.returncode}")
 
 
-def probe_duration(path):
+def ffprobe_json(path, args):
     try:
         p = subprocess.run(
-            [CFG["FFPROBE"], "-v", "error", "-show_entries", "format=duration", "-of", "json", path],
+            [CFG["FFPROBE"], "-v", "error"] + args + ["-of", "json", path],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             timeout=120,
         )
-        d = json.loads(p.stdout or "{}").get("format", {}).get("duration")
+        return json.loads(p.stdout or "{}")
+    except Exception:
+        return {}
+
+
+def probe_duration(path):
+    d = ffprobe_json(path, ["-show_entries", "format=duration"]).get("format", {}).get("duration")
+    try:
         return float(d) if d else 0.0
     except Exception:
         return 0.0
+
+
+def probe_dims(path):
+    streams = ffprobe_json(path, ["-show_entries", "stream=codec_type,width,height"]).get("streams", [])
+    for s in streams:
+        if s.get("codec_type") == "video" and s.get("width") and s.get("height"):
+            return int(s["width"]), int(s["height"])
+    return 0, 0
 
 
 # ---------------------------------------------------------------------------
@@ -220,19 +238,82 @@ def http_download(url, dest, on_bytes=None, timeout=90):
     return dest
 
 
+def prepare_direct_master(direct_url, max_height, workdir):
+    """Download the master playlist straight from the CDN, filter variants by
+    max_height and make all URIs absolute, so ffmpeg reads it directly."""
+    req = urllib.request.Request(direct_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=40) as r:
+        text = r.read().decode("utf-8", "replace")
+    if "#EXTM3U" not in text:
+        raise RuntimeError("direct master is not an m3u8 playlist")
+
+    lines = text.splitlines()
+    out = []
+    kept = 0
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if re.match(r"^#EXT-X-STREAM-INF", line, re.I):
+            mm = re.search(r"RESOLUTION=\d+x(\d+)", line, re.I)
+            h = int(mm.group(1)) if mm else 0
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            uri = lines[j].strip() if j < len(lines) else ""
+            if max_height and max_height > 0 and h and h > max_height:
+                i = j + 1
+                continue
+            out.append(line)
+            if uri and not uri.startswith("#"):
+                out.append(urllib.parse.urljoin(direct_url, uri))
+                kept += 1
+                i = j + 1
+                continue
+            i += 1
+            continue
+        out.append(re.sub(r'URI="([^"]+)"', lambda m: 'URI="' + urllib.parse.urljoin(direct_url, m.group(1)) + '"', line))
+        i += 1
+
+    if kept == 0:
+        out = lines
+    path = os.path.join(workdir, "master.m3u8")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
+    return path
+
+
 def download_hls(job, workdir):
     out = os.path.join(workdir, "source.mp4")
     set_status(job, f"⬇️ Скачиваю поток: <b>{esc(job.get('title'))}</b>…")
-    last = None
-    for _ in range(2):
+
+    attempts = []
+    if job.get("directUrl"):
+        attempts.append(("direct", job.get("directUrl"), int(job.get("maxHeight") or 0)))
+    attempts.append(("proxy", job.get("url"), 0))
+
+    last_err = None
+    for kind, url, mh in attempts:
+        if not url:
+            continue
         try:
-            run_ffmpeg(["-http_persistent", "0", "-i", job["url"], "-c", "copy", "-movflags", "+faststart", "-y", out])
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            if kind == "direct":
+                master = prepare_direct_master(url, mh, workdir)
+                run_ffmpeg(["-http_persistent", "0", "-i", master, "-c", "copy", "-movflags", "+faststart", "-y", out])
+            else:
+                run_ffmpeg(["-http_persistent", "0", "-i", url, "-c", "copy", "-movflags", "+faststart", "-y", out])
             if os.path.exists(out) and os.path.getsize(out) > 0:
+                log("hls download via", kind, os.path.getsize(out), "bytes")
                 return out, False
         except Exception as e:
-            last = e
-            time.sleep(2)
-    raise RuntimeError(f"ffmpeg: {last}")
+            last_err = e
+            log(f"hls via {kind} failed:", repr(e)[:220])
+            if kind == "proxy":
+                break
+    raise RuntimeError(f"ffmpeg: {last_err}")
 
 
 def resolve_youtube(job):
@@ -343,88 +424,102 @@ def download_direct(job, workdir):
 
 
 # ---------------------------------------------------------------------------
-# Upload / split
+# Upload: whole file (Bot API for <=48 MB, MTProto/Telethon for bigger)
 # ---------------------------------------------------------------------------
 
-def tg_caption(title, part=None, total=None):
-    s = f"<b>{esc(title)}</b>"
-    if part:
-        s += f"\nЧасть {part}/{total}"
-    return s[:1000]
+def tg_caption(title):
+    return f"<b>{esc(title)}</b>"[:1000]
 
 
-def send_media(job, path, title, audio_only=False, part=None, total=None):
-    caption = tg_caption(title, part, total)
-    if audio_only:
-        r = send_file(job, "sendAudio", path, caption, field="audio", mime="audio/mp4",
-                      extra={"title": (title or "audio")[:60]})
-    else:
-        r = send_file(job, "sendVideo", path, caption, field="video", mime="video/mp4",
-                      extra={"supports_streaming": "true"})
-    if not r.get("ok"):
-        desc = str(r.get("description") or r)
-        log("sendVideo failed:", desc)
-        if any(k in desc.lower() for k in ("too big", "too large", "413", "request entity")):
-            return {"ok": False, "too_big": True, "description": desc}
-        r2 = send_file(job, "sendDocument", path, caption, field="document",
-                       mime="audio/mp4" if audio_only else "video/mp4")
-        if not r2.get("ok"):
-            log("sendDocument failed:", r2.get("description"))
-        return r2
-    return r
+def upload_mtproto(job, path, audio_only, title):
+    """Upload the whole file via MTProto (Telethon + bot token), up to 2 GB."""
+    try:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
+    except ImportError:
+        log("installing telethon…")
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "telethon"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=240,
+        )
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
+    import asyncio
+
+    try:
+        api_id = int(str(CFG["TG_API_ID"]).strip())
+        api_hash = str(CFG["TG_API_HASH"]).strip()
+    except Exception:
+        raise RuntimeError("не заданы TG_API_ID / TG_API_HASH (my.telegram.org) для больших файлов")
+
+    duration = int(probe_duration(path) or 0)
+    width, height = (0, 0) if audio_only else probe_dims(path)
+    caption = tg_caption(title)
+
+    async def run():
+        client = TelegramClient(StringSession(), api_id, api_hash, connection_retries=5, retry_delay=2)
+        await client.start(bot_token=CFG["BOT_TOKEN"])
+        try:
+            last = [0.0]
+
+            async def progress(sent, total):
+                now = time.time()
+                if now - last[0] > 3 or sent >= total:
+                    last[0] = now
+                    pct = int(sent * 100 / total) if total else 0
+                    set_status(
+                        job,
+                        f"⬆️ Отправляю в Telegram… {pct}% ({sent // 1048576}/{max(1, total // 1048576)} МБ)",
+                    )
+
+            entity = int(job["chatId"])
+            if audio_only:
+                attrs = [DocumentAttributeAudio(duration=duration, title=(title or "audio")[:64])]
+                await client.send_file(
+                    entity, path, caption=caption, parse_mode="html", attributes=attrs,
+                    mime_type="audio/mp4", progress_callback=progress,
+                )
+            else:
+                attrs = [DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)]
+                await client.send_file(
+                    entity, path, caption=caption, parse_mode="html", attributes=attrs,
+                    mime_type="video/mp4", progress_callback=progress, supports_streaming=True,
+                )
+        finally:
+            await client.disconnect()
+
+    asyncio.run(run())
 
 
-def split_media(job, path, workdir, audio_only=False, max_size=LIMIT):
-    duration = probe_duration(path)
+def upload_all(job, path, audio_only, title):
     size = os.path.getsize(path)
-    if duration <= 0:
-        raise RuntimeError("ffprobe: не удалось определить длительность для нарезки")
-    parts = max(2, int(size // (max_size * 0.9)) + 1)
+    if size > MT_PROTO_LIMIT:
+        # Telegram accepts at most 2 GB via MTProto; a single file is impossible
+        raise RuntimeError(f"файл {size // 1048576} МБ больше лимита Telegram 2 ГБ (цельным файлом не отправить)")
 
-    for attempt in range(5):
-        seg_time = duration / parts + 1.0
-        outdir = os.path.join(workdir, "parts")
-        shutil.rmtree(outdir, ignore_errors=True)
-        os.makedirs(outdir)
-        ext = "m4a" if audio_only else "mp4"
-        pattern = os.path.join(outdir, f"part_%03d.{ext}")
-        set_status(job, f"✂️ Режу на части (~{parts} шт.)…")
-        args = ["-i", path, "-c", "copy"]
-        if not audio_only:
-            args += ["-map", "0", "-f", "segment", "-segment_time", str(seg_time),
-                     "-reset_timestamps", "1", "-segment_format", "mp4", "-y", pattern]
-        else:
-            args += ["-f", "segment", "-segment_time", str(seg_time),
-                     "-reset_timestamps", "1", "-y", pattern]
-        run_ffmpeg(args)
-        files = sorted(os.path.join(outdir, f) for f in os.listdir(outdir))
-        biggest = max((os.path.getsize(f) for f in files), default=0)
-        log(f"split attempt {attempt + 1}: {len(files)} parts, max {biggest // 1048576} MB")
-        if files and biggest <= max_size:
-            return files
-        parts = int(parts * 1.35) + 1
-    raise RuntimeError("не удалось нарезать файл под лимит 50 МБ")
-
-
-def upload_all(job, path, audio_only, title, workdir):
-    size = os.path.getsize(path)
-    if size <= LIMIT:
+    if size <= BOT_API_LIMIT:
         set_status(job, f"⬆️ Отправляю в Telegram… ({max(1, size // 1048576)} МБ)")
-        r = send_media(job, path, title, audio_only=audio_only)
-        if r.get("ok") or not r.get("too_big"):
+        caption = tg_caption(title)
+        if audio_only:
+            r = send_file_botapi(job, "sendAudio", path, caption, field="audio", mime="audio/mp4",
+                                 extra={"title": (title or "audio")[:60]})
+        else:
+            r = send_file_botapi(job, "sendVideo", path, caption, field="video", mime="video/mp4",
+                                 extra={"supports_streaming": "true"})
+        if r.get("ok"):
             return
-        log("Telegram said too big, splitting")
+        log("Bot API upload failed, trying MTProto:", r.get("description"))
 
-    files = split_media(job, path, workdir, audio_only=audio_only)
-    total = len(files)
-    for i, fpath in enumerate(files, 1):
-        set_status(job, f"⬆️ Отправляю часть {i}/{total}…")
-        r = send_media(job, fpath, title, audio_only=audio_only, part=i, total=total)
-        if not r.get("ok"):
-            log("part upload failed:", r.get("description"))
-            time.sleep(2)
-            send_media(job, fpath, title, audio_only=audio_only, part=i, total=total)
-        time.sleep(0.7)
+    if not CFG["TG_API_ID"] or not CFG["TG_API_HASH"]:
+        raise RuntimeError(
+            "файл больше 48 МБ, а TG_API_ID/TG_API_HASH не заданы — цельный файл отправить нечем "
+            "(нужны api_id и api_hash с my.telegram.org)"
+        )
+
+    set_status(job, f"⬆️ Отправляю цельным файлом… ({max(1, size // 1048576)} МБ)")
+    upload_mtproto(job, path, audio_only, title)
 
 
 # ---------------------------------------------------------------------------
@@ -446,7 +541,7 @@ def process(job):
             raise RuntimeError("неизвестный тип задачи")
 
         title = job.get("title") or "Видео"
-        upload_all(job, path, audio_only, title, workdir)
+        upload_all(job, path, audio_only, title)
         set_status(job, f"✅ Готово: <b>{esc(title)}</b>")
         app_api("done", {"id": job.get("id"), "status": "done"})
     except Exception as e:
@@ -473,6 +568,9 @@ def main():
         try:
             app_api("heartbeat", {"name": os.environ.get("COMPUTERNAME") or "cloud", "version": VERSION})
             resp = app_api("poll")
+            if isinstance(resp, dict) and isinstance(resp.get("tgApi"), dict):
+                CFG["TG_API_ID"] = str(resp["tgApi"].get("id") or CFG.get("TG_API_ID") or "")
+                CFG["TG_API_HASH"] = str(resp["tgApi"].get("hash") or CFG.get("TG_API_HASH") or "")
             job = (resp or {}).get("job")
             if job:
                 idle_logged = False
