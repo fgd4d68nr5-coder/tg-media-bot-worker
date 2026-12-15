@@ -1,0 +1,25 @@
+name: download-worker
+
+on:
+  workflow_dispatch:
+
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+          python3 --version
+      - name: Run download worker
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          INVIDIOUS_API_URLS: ${{ secrets.INVIDIOUS_API_URLS }}
+        run: python3 tg_worker.py --drain
