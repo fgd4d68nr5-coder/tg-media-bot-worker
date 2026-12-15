@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TG Media Bot — download worker v3 (standard library + optional Telethon).
+TG Media Bot — download worker v3.1 (standard library + optional Telethon).
 
 - Polls the bot queue (/api/worker), downloads YouTube videos (Invidious proxy
   streams) or HLS streams (LordFilm / LordSerial — direct CDN or via the bot's
@@ -9,16 +9,26 @@ TG Media Bot — download worker v3 (standard library + optional Telethon).
   * files <= 48 MB -> Telegram Bot API (sendVideo / sendAudio / sendDocument)
   * files >  48 MB -> MTProto upload (Telethon, bot token) up to 2 GB, one file
 
+Speed (v3.1):
+- HTTP downloads use parallel Range connections;
+- HLS playlists are pulled by our own parallel segment downloader (video +
+  default audio track), then remuxed with ffmpeg -c copy;
+- MTProto upload pipelines concurrent SaveBigFilePart requests over one
+  connection and reuses a saved session string (no re-auth every run).
+
 Needed for big single-file uploads: TG_API_ID / TG_API_HASH (my.telegram.org).
 Run:  python3 tg_worker.py [--drain]
 """
+import concurrent.futures
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import urllib.error
@@ -33,9 +43,11 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.0"
+VERSION = "3.1"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
+DL_THREADS = int(os.environ.get("TG_DL_THREADS", "16") or 16)
+UPLOAD_PARALLEL = int(os.environ.get("TG_UPLOAD_PARALLEL", "12") or 12)
 
 
 def log(*args):
@@ -218,7 +230,7 @@ def probe_dims(path):
 
 
 # ---------------------------------------------------------------------------
-# Downloaders
+# HTTP downloads (single stream + parallel ranges)
 # ---------------------------------------------------------------------------
 
 def http_download(url, dest, on_bytes=None, timeout=90):
@@ -243,12 +255,324 @@ def http_download(url, dest, on_bytes=None, timeout=90):
     return dest
 
 
+def _range_download(url, dest, start, end, on_chunk=None, timeout=90):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": f"bytes={start}-{end}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        if r.status not in (200, 206):
+            raise RuntimeError(f"range {start}-{end}: HTTP {r.status}")
+        with open(dest, "r+b") as f:
+            f.seek(start)
+            remaining = end - start + 1
+            while remaining > 0:
+                chunk = r.read(min(262144, remaining))
+                if not chunk:
+                    break
+                f.write(chunk)
+                if on_chunk:
+                    on_chunk(len(chunk))
+                remaining -= len(chunk)
+            if remaining > 0:
+                raise RuntimeError(f"short read {end - start + 1 - remaining}/{end - start + 1}")
+
+
+def http_download_parallel(url, dest, size=None, on_bytes=None, threads=8):
+    """Downloads a file with N parallel HTTP Range connections (much faster than one stream)."""
+    if not size or size < 8 * 1024 * 1024 or threads <= 1:
+        return http_download(url, dest, on_bytes)
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-1"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            status = r.status
+            cr = r.headers.get("Content-Range") or ""
+            mm = re.search(r"/(\d+)", cr)
+            if mm:
+                size = int(mm.group(1))
+            if status != 206:
+                raise RuntimeError("no range support")
+    except Exception:
+        return http_download(url, dest, on_bytes)
+
+    with open(dest, "wb") as f:
+        f.truncate(size)
+
+    counter = [0]
+    lock = threading.Lock()
+    last = [0.0]
+
+    seg = ((size + threads - 1) // threads + 1048575) // 1048576 * 1048576
+    ranges = []
+    s = 0
+    while s < size:
+        ranges.append((s, min(size - 1, s + seg - 1)))
+        s += seg
+
+    def add(n):
+        with lock:
+            counter[0] += n
+            now = time.time()
+            if on_bytes and now - last[0] > 3:
+                last[0] = now
+                on_bytes(min(counter[0], size), size)
+
+    def worker(rng):
+        st, en = rng
+        err = None
+        for attempt in range(4):
+            try:
+                _range_download(url, dest, st, en, on_chunk=add)
+                return
+            except Exception as e:
+                err = e
+                time.sleep(1 + attempt)
+        raise RuntimeError(f"range {st}-{en}: {err}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as ex:
+        list(ex.map(worker, ranges))
+    if on_bytes:
+        on_bytes(size, size)
+    return dest
+
+
+# ---------------------------------------------------------------------------
+# HLS: parallel segment downloader (direct CDN)
+# ---------------------------------------------------------------------------
+
+def _http_get_text(url, timeout=40):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def _m3u_attrs(line):
+    attrs = {}
+    if ":" not in line:
+        return attrs
+    rest = line.split(":", 1)[1]
+    for m in re.finditer(r'([A-Z0-9-]+)=("([^"]*)"|[^,]*)', rest):
+        attrs[m.group(1)] = m.group(3) if m.group(3) is not None else m.group(2)
+    return attrs
+
+
+def _parse_hls_master(text, base_url):
+    lines = [l.strip() for l in text.splitlines()]
+    variants = []
+    audio_media = {}
+    for i, line in enumerate(lines):
+        if line.startswith("#EXT-X-MEDIA"):
+            a = _m3u_attrs(line)
+            if a.get("TYPE") == "AUDIO" and a.get("URI"):
+                a["url"] = urllib.parse.urljoin(base_url, a["URI"])
+                audio_media.setdefault(a.get("GROUP-ID") or "", []).append(a)
+        elif line.startswith("#EXT-X-STREAM-INF"):
+            a = _m3u_attrs(line)
+            h = 0
+            mm = re.search(r"RESOLUTION=\d+x(\d+)", line)
+            if mm:
+                h = int(mm.group(1))
+            j = i + 1
+            while j < len(lines) and (not lines[j] or lines[j].startswith("#")):
+                j += 1
+            if j < len(lines):
+                variants.append({
+                    "url": urllib.parse.urljoin(base_url, lines[j]),
+                    "h": h,
+                    "bw": int(a.get("BANDWIDTH") or 0),
+                    "audio": a.get("AUDIO") or "",
+                })
+    return variants, audio_media
+
+
+def _parse_media_playlist(text, base_url):
+    """Returns {segments, init, duration} or None when the shape is unsupported
+    (encryption, byte ranges, live playlist) — caller falls back to ffmpeg."""
+    if "#EXT-X-ENDLIST" not in text:
+        return None
+    segs = []
+    init = None
+    dur = 0.0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-MAP"):
+            a = _m3u_attrs(line)
+            if a.get("URI"):
+                init = urllib.parse.urljoin(base_url, a["URI"])
+        elif line.startswith("#EXT-X-KEY"):
+            a = _m3u_attrs(line)
+            if (a.get("METHOD") or "NONE") != "NONE":
+                return None
+        elif line.startswith("#EXT-X-BYTERANGE"):
+            return None
+        elif line.startswith("#EXTINF"):
+            try:
+                dur += float(line.split(":", 1)[1].split(",")[0])
+            except Exception:
+                pass
+        elif not line.startswith("#"):
+            segs.append(urllib.parse.urljoin(base_url, line))
+    if not segs:
+        return None
+    return {"segments": segs, "init": init, "duration": dur}
+
+
+def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
+    paths = [os.path.join(workdir, f"{prefix}_{i:05d}.part") for i in range(len(urls))]
+    state = {"done": 0}
+    lock = threading.Lock()
+
+    def work(i):
+        url = urls[i]
+        dest = paths[i]
+        err = None
+        for attempt in range(4):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    data = r.read()
+                if not data:
+                    raise RuntimeError("empty segment")
+                with open(dest, "wb") as f:
+                    f.write(data)
+                with lock:
+                    state["done"] += 1
+                    if on_progress and (state["done"] % 5 == 0 or state["done"] == len(urls)):
+                        on_progress(state["done"], len(urls))
+                return
+            except Exception as e:
+                err = e
+                time.sleep(0.5 + attempt * 0.7)
+        raise RuntimeError(f"segment {i}: {err}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(threads, len(urls)))) as ex:
+        list(ex.map(work, range(len(urls))))
+    return paths
+
+
+def _concat_parts(paths, out, init_path=None):
+    with open(out, "wb") as o:
+        if init_path and os.path.exists(init_path):
+            with open(init_path, "rb") as f:
+                shutil.copyfileobj(f, o, 1024 * 1024)
+            try:
+                os.remove(init_path)
+            except OSError:
+                pass
+        for p in paths:
+            with open(p, "rb") as f:
+                shutil.copyfileobj(f, o, 1024 * 1024)
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    return out
+
+
+def _cleanup_workdir_tmp(workdir):
+    try:
+        for name in os.listdir(workdir):
+            if name.endswith(".part") or name.startswith("v_stream") or name.startswith("a_stream") \
+                    or name == "master.m3u8" or name == "source.mp4":
+                try:
+                    os.remove(os.path.join(workdir, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _hls_parallel_direct(job, master_url, max_height, workdir):
+    """Parallel HLS download: pick best variant <= max_height, pull the video
+    playlist and the default audio playlist, download all segments with a
+    thread pool, concat and remux with ffmpeg -c copy.
+    Returns output path, or None when the playlist shape is unsupported."""
+    text = _http_get_text(master_url)
+    if "#EXTM3U" not in text:
+        raise RuntimeError("direct master is not an m3u8 playlist")
+
+    variants, audio_media = _parse_hls_master(text, master_url)
+    if variants:
+        cands = [v for v in variants if not max_height or not v["h"] or v["h"] <= max_height] or variants
+
+        def score(v):
+            grp = audio_media.get(v["audio"] or "") or []
+            ok_default = (not v["audio"]) or any(a.get("DEFAULT") == "YES" for a in grp)
+            return (1 if ok_default else 0, v["h"], v["bw"])
+
+        pick = max(cands, key=score)
+        getext = _http_get_text
+        v_url = pick["url"]
+        v_pl = _parse_media_playlist(getext(v_url), v_url)
+        if v_pl is None:
+            return None
+        a_pl = None
+        if pick["audio"]:
+            grp = audio_media.get(pick["audio"]) or []
+            if not grp:
+                return None
+            a = next((x for x in grp if x.get("DEFAULT") == "YES"), grp[0])
+            a_pl = _parse_media_playlist(getext(a["url"]), a["url"])
+            if a_pl is None:
+                return None
+    else:
+        v_pl = _parse_media_playlist(text, master_url)
+        if v_pl is None:
+            return None
+        a_pl = None
+        pick = {"h": 0}
+
+    title = esc(job.get("title"))
+    qlabel = f" {pick['h']}p" if pick.get("h") else ""
+    t0 = time.time()
+
+    def prog_v(done, total):
+        set_status(job, f"⬇️ Скачиваю поток{qlabel}: <b>{title}</b>… {int(done * 100 / total)}%")
+
+    set_status(job, f"⬇️ Скачиваю поток{qlabel}: <b>{title}</b>…")
+    v_paths = _download_segments(v_pl["segments"], workdir, "v", threads=DL_THREADS, on_progress=prog_v)
+
+    v_ext = ".mp4" if v_pl["init"] else ".ts"
+    v_stream = os.path.join(workdir, "v_stream" + v_ext)
+    v_init = None
+    if v_pl["init"]:
+        v_init = os.path.join(workdir, "v_init.part")
+        http_download(v_pl["init"], v_init)
+    _concat_parts(v_paths, v_stream, v_init)
+
+    a_stream = None
+    if a_pl:
+        def prog_a(done, total):
+            set_status(job, f"⬇️ Аудиодорожка: <b>{title}</b>… {int(done * 100 / total)}%")
+
+        set_status(job, f"⬇️ Аудиодорожка: <b>{title}</b>…")
+        a_paths = _download_segments(a_pl["segments"], workdir, "a", threads=8, on_progress=prog_a)
+        a_ext = ".mp4" if a_pl["init"] else ".ts"
+        a_stream = os.path.join(workdir, "a_stream" + a_ext)
+        a_init = None
+        if a_pl["init"]:
+            a_init = os.path.join(workdir, "a_init.part")
+            http_download(a_pl["init"], a_init)
+        _concat_parts(a_paths, a_stream, a_init)
+
+    out = os.path.join(workdir, "source.mp4")
+    set_status(job, f"🔗 Собираю видео: <b>{title}</b>…")
+    if a_stream:
+        run_ffmpeg(["-i", v_stream, "-i", a_stream, "-map", "0:v:0", "-map", "1:a:0",
+                    "-c", "copy", "-movflags", "+faststart", "-y", out])
+    else:
+        run_ffmpeg(["-i", v_stream, "-c", "copy", "-movflags", "+faststart", "-y", out])
+    if os.path.exists(out) and os.path.getsize(out) > 0:
+        log(f"hls parallel done: {len(v_pl['segments'])} segments, audio segments "
+            f"{len(a_pl['segments']) if a_pl else 0}, {os.path.getsize(out)} bytes in {time.time() - t0:.1f}s")
+        return out
+    return None
+
+
 def prepare_direct_master(direct_url, max_height, workdir):
     """Download the master playlist straight from the CDN, filter variants by
     max_height and make all URIs absolute, so ffmpeg reads it directly."""
-    req = urllib.request.Request(direct_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
-    with urllib.request.urlopen(req, timeout=40) as r:
-        text = r.read().decode("utf-8", "replace")
+    text = _http_get_text(direct_url)
     if "#EXTM3U" not in text:
         raise RuntimeError("direct master is not an m3u8 playlist")
 
@@ -301,11 +625,16 @@ def download_hls(job, workdir):
         if not url:
             continue
         try:
-            try:
-                os.remove(out)
-            except OSError:
-                pass
+            _cleanup_workdir_tmp(workdir)
             if kind == "direct":
+                res = None
+                try:
+                    res = _hls_parallel_direct(job, url, mh, workdir)
+                except Exception as e:
+                    log("hls parallel failed, falling back to ffmpeg:", repr(e)[:200])
+                    _cleanup_workdir_tmp(workdir)
+                if res:
+                    return res, False
                 master = prepare_direct_master(url, mh, workdir)
                 run_ffmpeg(["-http_persistent", "0", "-i", master, "-c", "copy", "-movflags", "+faststart", "-y", out])
             else:
@@ -321,6 +650,83 @@ def download_hls(job, workdir):
     raise RuntimeError(f"ffmpeg: {last_err}")
 
 
+# ---------------------------------------------------------------------------
+# YouTube (Invidious)
+# ---------------------------------------------------------------------------
+
+def _inv_get(base, vid, local):
+    q = "?local=true" if local else ""
+    req = urllib.request.Request(
+        f"{base}/api/v1/videos/{vid}{q}",
+        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=40) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _pi(v, default=0):
+    try:
+        return int(v)
+    except Exception:
+        return default
+
+
+def _pick_inv_formats(data, want, base):
+    adaptive = data.get("adaptiveFormats") or []
+
+    def absolute(u):
+        return u if u.startswith("http") else base + u
+
+    auds = [f for f in adaptive if "audio" in (f.get("type") or "") and f.get("url")]
+    if want == "mp3":
+        mp4a = [f for f in auds if "mp4" in (f.get("type") or "")] or auds
+        mp4a.sort(key=lambda f: _pi(f.get("bitrate")), reverse=True)
+        if not mp4a:
+            return True, None, None
+        return True, None, {"url": absolute(mp4a[0]["url"]), "size": _pi(mp4a[0].get("clen")) or None}
+
+    target_h = {"360": 360, "720": 720, "1080": 1080}.get(want, 720)
+    vids = []
+    for f in adaptive:
+        t = f.get("type") or ""
+        url = f.get("url")
+        if "video" not in t or "mp4" not in t or not url:
+            continue
+        mm = re.match(r"(\d+)p", f.get("qualityLabel") or "")
+        h = int(mm.group(1)) if mm else 0
+        if not h:
+            continue
+        vids.append({
+            "url": absolute(url),
+            "h": h,
+            "avc": "avc1" in t,
+            "bitrate": _pi(f.get("bitrate")),
+            "size": _pi(f.get("clen")) or None,
+        })
+    if not vids:
+        return False, None, None
+    vids = [v for v in vids if v["h"] <= target_h] or vids
+    vids.sort(key=lambda v: (v["avc"], v["h"], v["bitrate"]), reverse=True)
+    pick_v = vids[0]
+
+    am = [f for f in auds if "mp4" in (f.get("type") or "")]
+    am.sort(key=lambda f: _pi(f.get("bitrate")), reverse=True)
+    pick_a = None
+    if am:
+        pick_a = {"url": absolute(am[0]["url"]), "size": _pi(am[0].get("clen")) or None}
+    return False, pick_v, pick_a
+
+
+def _range_ok(url):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-1023"})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            r.read(32)
+            return r.status in (200, 206)
+    except Exception:
+        return False
+
+
 def resolve_youtube(job):
     bases = [b.strip().rstrip("/") for b in CFG["INVIDIOUS_API_URLS"].split(",") if b.strip()]
     vid = job.get("videoId") or ""
@@ -329,64 +735,49 @@ def resolve_youtube(job):
 
     for base in bases:
         try:
-            req = urllib.request.Request(
-                f"{base}/api/v1/videos/{vid}?local=true",
-                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=40) as r:
-                data = json.loads(r.read().decode("utf-8"))
-            if not data or data.get("error"):
-                last_err = (data or {}).get("error")
+            local_data = _inv_get(base, vid, True)
+            if not local_data or local_data.get("error"):
+                last_err = (local_data or {}).get("error") or "empty response"
                 continue
-
-            adaptive = data.get("adaptiveFormats") or []
-
-            def absolute(u):
-                return u if u.startswith("http") else base + u
-
-            if want == "mp3":
-                auds = [f for f in adaptive if "audio" in (f.get("type") or "") and f.get("url")]
-                auds.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=True)
-                if auds:
-                    return {"audio_only": True, "audio_url": absolute(auds[0]["url"]), "title": data.get("title")}
-                continue
-
-            target_h = {"360": 360, "720": 720, "1080": 1080}.get(want, 720)
-            vids = []
-            for f in adaptive:
-                t = f.get("type") or ""
-                url = f.get("url")
-                if "video" not in t or "mp4" not in t or not url:
+            audio_only, pv, pa = _pick_inv_formats(local_data, want, base)
+            if audio_only:
+                if not pa:
+                    last_err = "no audio"
                     continue
-                mm = re.match(r"(\d+)p", f.get("qualityLabel") or "")
-                h = int(mm.group(1)) if mm else 0
-                if not h:
-                    continue
-                vids.append({
-                    "url": absolute(url),
-                    "h": h,
-                    "avc": "avc1" in t,
-                    "bitrate": int(f.get("bitrate") or 0),
-                })
-            vids = [v for v in vids if v["h"] <= target_h] or vids
-            if not vids:
+                return {
+                    "audio_only": True,
+                    "title": local_data.get("title"),
+                    "audio_url": pa["url"],
+                    "audio_size": pa.get("size"),
+                }
+            if not pv or not pa:
+                last_err = "no formats"
                 continue
-            vids.sort(key=lambda v: (v["avc"], v["h"], v["bitrate"]), reverse=True)
-            pick = vids[0]
 
-            auds = [
-                f for f in adaptive
-                if "audio" in (f.get("type") or "") and "mp4" in (f.get("type") or "") and f.get("url")
-            ]
-            auds.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=True)
-            if not auds:
-                continue
+            v_url, a_url = pv["url"], pa["url"]
+            v_size, a_size = pv.get("size"), pa.get("size")
+
+            # Invidious "non-local" response points at googlevideo CDN directly.
+            # If the GitHub runner IP is allowed to fetch it, downloads are way faster.
+            try:
+                direct_data = _inv_get(base, vid, False)
+                _, dv, da = _pick_inv_formats(direct_data, want, base)
+                if dv and da and _range_ok(dv["url"]):
+                    v_url, a_url = dv["url"], da["url"]
+                    v_size = dv.get("size") or v_size
+                    a_size = da.get("size") or a_size
+                    log("using direct googlevideo urls")
+            except Exception as e:
+                log("direct url probe failed:", str(e)[:140])
+
             return {
                 "audio_only": False,
-                "video_url": pick["url"],
-                "audio_url": absolute(auds[0]["url"]),
-                "title": data.get("title"),
-                "height": pick["h"],
+                "title": local_data.get("title"),
+                "height": pv["h"],
+                "video_url": v_url,
+                "video_size": v_size,
+                "audio_url": a_url,
+                "audio_size": a_size,
             }
         except Exception as e:
             last_err = f"{type(e).__name__}: {str(e)[:180]}"
@@ -403,22 +794,32 @@ def download_youtube(job, workdir):
 
             if info.get("audio_only"):
                 apath0 = os.path.join(workdir, "audio.m4a")
-                http_download(info["audio_url"], apath0, lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"))
+                http_download_parallel(
+                    info["audio_url"], apath0, info.get("audio_size"),
+                    lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"),
+                    threads=4,
+                )
                 return apath0, True
 
             vpath = os.path.join(workdir, "video.mp4")
             apath = os.path.join(workdir, "audio.m4a")
+            t0 = time.time()
             set_status(job, f"⬇️ Скачиваю видео ({info.get('height', '?')}p)…")
-            http_download(
-                info["video_url"],
-                vpath,
+            http_download_parallel(
+                info["video_url"], vpath, info.get("video_size"),
                 lambda g, t: set_status(
                     job,
                     f"⬇️ Видео… {g // 1048576} МБ" + (f" / {t // 1048576} МБ" if t else ""),
                 ),
+                threads=8,
             )
+            log(f"video downloaded in {time.time() - t0:.1f}s", os.path.getsize(vpath), "bytes")
             set_status(job, "⬇️ Скачиваю аудиодорожку…")
-            http_download(info["audio_url"], apath)
+            http_download_parallel(
+                info["audio_url"], apath, info.get("audio_size"),
+                lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"),
+                threads=4,
+            )
             set_status(job, "🔗 Собираю видео…")
             run_ffmpeg(["-i", vpath, "-i", apath, "-c", "copy", "-movflags", "+faststart", "-y", out])
             return out, False
@@ -472,11 +873,16 @@ def ensure_telethon():
 
 
 def upload_mtproto(job, path, audio_only, title):
-    """Upload the whole file via MTProto (Telethon + bot token), up to 2 GB."""
+    """Upload the whole file via MTProto (Telethon + bot token), up to 2 GB.
+
+    v3.1: concurrent SaveBigFilePart requests pipelined over one connection,
+    and the session string is cached in Redis (dl:tg:session) so the worker
+    does not re-auth (ImportBotAuthorization) on every run."""
     ensure_telethon()
     from telethon import TelegramClient
     from telethon.sessions import StringSession
-    from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo
+    from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
+    from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo, InputFile, InputFileBig
     import asyncio
 
     try:
@@ -485,39 +891,121 @@ def upload_mtproto(job, path, audio_only, title):
     except Exception:
         raise RuntimeError("не заданы TG_API_ID / TG_API_HASH (my.telegram.org) для больших файлов")
 
+    size = os.path.getsize(path)
     duration = int(probe_duration(path) or 0)
     width, height = (0, 0) if audio_only else probe_dims(path)
     caption = tg_caption(title)
 
-    async def run():
-        client = TelegramClient(StringSession(), api_id, api_hash, connection_retries=5, retry_delay=2)
-        await client.start(bot_token=CFG["BOT_TOKEN"])
-        try:
-            last = [0.0]
+    part_size = 512 * 1024
+    parts = (size + part_size - 1) // part_size
+    is_big = size > 10 * 1024 * 1024
+    file_id = random.randrange(1, 2 ** 63)
+    fname = "audio.m4a" if audio_only else "video.mp4"
 
-            async def progress(sent, total):
-                now = time.time()
-                if now - last[0] > 3 or sent >= total:
-                    last[0] = now
-                    pct = int(sent * 100 / total) if total else 0
-                    set_status(
-                        job,
-                        f"⬆️ Отправляю в Telegram… {pct}% ({sent // 1048576}/{max(1, total // 1048576)} МБ)",
+    saved_session = ""
+    try:
+        saved_session = str((app_api("tgget") or {}).get("session") or "")
+    except Exception as e:
+        log("tgget failed:", str(e)[:140])
+
+    async def run():
+        if saved_session:
+            client = TelegramClient(StringSession(saved_session), api_id, api_hash, connection_retries=5, retry_delay=2)
+            await client.connect()
+            ok = False
+            try:
+                ok = (await client.get_me()) is not None
+            except Exception as e:
+                log("saved session invalid:", type(e).__name__, str(e)[:120])
+            if not ok:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                client = TelegramClient(StringSession(), api_id, api_hash, connection_retries=5, retry_delay=2)
+                await client.start(bot_token=CFG["BOT_TOKEN"])
+                try:
+                    app_api("tgset", {"session": client.session.save()})
+                except Exception as e:
+                    log("tgset failed:", str(e)[:140])
+        else:
+            client = TelegramClient(StringSession(), api_id, api_hash, connection_retries=5, retry_delay=2)
+            await client.start(bot_token=CFG["BOT_TOKEN"])
+            try:
+                app_api("tgset", {"session": client.session.save()})
+            except Exception as e:
+                log("tgset failed:", str(e)[:140])
+
+        try:
+            state = {"done": 0}
+
+            async def progress():
+                while state["done"] < size:
+                    await asyncio.sleep(2.5)
+                    pct = min(99, int(state["done"] * 100 / size)) if size else 0
+                    await asyncio.to_thread(
+                        set_status, job,
+                        f"⬆️ Отправляю в Telegram… {pct}% ({state['done'] // 1048576}/{max(1, size // 1048576)} МБ)",
                     )
 
-            entity = int(job["chatId"])
+            q = asyncio.Queue()
+            for i in range(parts):
+                q.put_nowait(i)
+            errors = []
+
+            async def uploader():
+                f = open(path, "rb")
+                try:
+                    while True:
+                        try:
+                            idx = q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            return
+                        f.seek(idx * part_size)
+                        data = f.read(part_size)
+                        for attempt in range(5):
+                            try:
+                                if is_big:
+                                    await client(SaveBigFilePartRequest(file_id, idx, parts, data))
+                                else:
+                                    await client(SaveFilePartRequest(file_id, idx, data))
+                                state["done"] += len(data)
+                                break
+                            except Exception as e:
+                                name = type(e).__name__
+                                if "FloodWait" in name:
+                                    wait = getattr(e, "seconds", 5) + 1
+                                    log("part", idx, "flood wait", wait)
+                                    await asyncio.sleep(wait)
+                                else:
+                                    log("part", idx, "retry:", name, str(e)[:110])
+                                    await asyncio.sleep(1 + attempt)
+                        else:
+                            errors.append(idx)
+                finally:
+                    f.close()
+
+            t0 = time.time()
+            pt = asyncio.create_task(progress())
+            await asyncio.gather(*[uploader() for _ in range(min(UPLOAD_PARALLEL, parts))])
+            pt.cancel()
+            if errors:
+                raise RuntimeError(f"upload parts failed: {errors[:5]} of {parts}")
+            log(f"mtproto parts uploaded in {time.time() - t0:.1f}s ({size / 1048576 / max(0.1, time.time() - t0):.1f} MB/s)")
+
+            fh = InputFileBig(file_id, parts, fname) if is_big else InputFile(file_id, parts, fname, "")
             if audio_only:
                 attrs = [DocumentAttributeAudio(duration=duration, title=(title or "audio")[:64])]
-                await client.send_file(
-                    entity, path, caption=caption, parse_mode="html", attributes=attrs,
-                    mime_type="audio/mp4", progress_callback=progress,
-                )
+                mime = "audio/mp4"
             else:
                 attrs = [DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)]
-                await client.send_file(
-                    entity, path, caption=caption, parse_mode="html", attributes=attrs,
-                    mime_type="video/mp4", progress_callback=progress, supports_streaming=True,
-                )
+                mime = "video/mp4"
+            ts = time.time()
+            await client.send_file(
+                int(job["chatId"]), fh, caption=caption, parse_mode="html",
+                attributes=attrs, mime_type=mime, supports_streaming=not audio_only,
+            )
+            log(f"mtproto message sent in {time.time() - ts:.1f}s")
         finally:
             await client.disconnect()
 
