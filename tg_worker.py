@@ -43,11 +43,21 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.1"
+VERSION = "3.2"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
-DL_THREADS = int(os.environ.get("TG_DL_THREADS", "16") or 16)
-UPLOAD_PARALLEL = int(os.environ.get("TG_UPLOAD_PARALLEL", "12") or 12)
+
+
+def _env_int(name, default, lo=1, hi=64):
+    try:
+        v = int(str(os.environ.get(name, "") or default).strip())
+    except Exception:
+        v = default
+    return max(lo, min(hi, v))
+
+
+DL_THREADS = _env_int("TG_DL_THREADS", 16, 1, 32)
+UPLOAD_PARALLEL = _env_int("TG_UPLOAD_PARALLEL", 12, 1, 32)
 
 
 def log(*args):
@@ -99,8 +109,15 @@ def app_api(action, payload=None, timeout=45):
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8") or "{}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            body_txt = e.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            body_txt = ""
+        raise RuntimeError(f"app_api {action}: HTTP {e.code} {body_txt}") from None
 
 
 # ---------------------------------------------------------------------------
@@ -126,16 +143,32 @@ def tg_json(method, params, timeout=60):
         return {"ok": False, "description": str(e)}
 
 
+_status_lock = threading.Lock()
+_status_block_until = [0.0]
+
+
 def set_status(job, text):
     mid = job.get("statusMessageId")
     if not mid:
         return
-    tg_json("editMessageText", {
-        "chat_id": job["chatId"],
-        "message_id": mid,
-        "text": text[:4000],
-        "parse_mode": "HTML",
-    })
+    if time.time() < _status_block_until[0]:
+        return
+    with _status_lock:
+        if time.time() < _status_block_until[0]:
+            return
+        r = tg_json("editMessageText", {
+            "chat_id": job["chatId"],
+            "message_id": mid,
+            "text": text[:4000],
+            "parse_mode": "HTML",
+        })
+        if isinstance(r, dict) and not r.get("ok"):
+            ra = (r.get("parameters") or {}).get("retry_after")
+            if ra:
+                try:
+                    _status_block_until[0] = time.time() + float(ra)
+                except Exception:
+                    pass
 
 
 def send_file_botapi(job, method, path, caption, field="video", mime="video/mp4", extra=None):
@@ -185,6 +218,7 @@ def send_file_botapi(job, method, path, caption, field="video", mime="video/mp4"
 # ---------------------------------------------------------------------------
 
 def run_ffmpeg(args, timeout=None):
+    timeout = timeout or 3600
     cmd = [CFG["FFMPEG"], "-hide_banner", "-loglevel", "error", "-nostdin"] + args
     p = subprocess.run(
         cmd,
@@ -252,18 +286,33 @@ def http_download(url, dest, on_bytes=None, timeout=90):
             if on_bytes and time.time() - last > 4:
                 last = time.time()
                 on_bytes(got, total)
+    if got <= 0 or (total and got != total):
+        raise RuntimeError(f"short read {got}/{total or '?'} on {url.split('?')[0][:120]}")
     return dest
 
 
-def _range_download(url, dest, start, end, on_chunk=None, timeout=90):
+class _NoRangeSupport(Exception):
+    pass
+
+
+def _range_download(url, dest, start, end, on_chunk=None, timeout=90, should_stop=None):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": f"bytes={start}-{end}"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        if r.status not in (200, 206):
+        if r.status == 200:
+            # server ignored Range and sends the whole file from byte 0 — never write that into a segment
+            raise _NoRangeSupport("server ignored Range (HTTP 200)")
+        if r.status != 206:
             raise RuntimeError(f"range {start}-{end}: HTTP {r.status}")
+        cr = r.headers.get("Content-Range") or ""
+        mm = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr.strip())
+        if not mm or int(mm.group(1)) != start or int(mm.group(2)) < end:
+            raise _NoRangeSupport(f"bad Content-Range: {cr!r}")
         with open(dest, "r+b") as f:
             f.seek(start)
             remaining = end - start + 1
             while remaining > 0:
+                if should_stop and should_stop():
+                    raise RuntimeError("aborted")
                 chunk = r.read(min(262144, remaining))
                 if not chunk:
                     break
@@ -296,10 +345,6 @@ def http_download_parallel(url, dest, size=None, on_bytes=None, threads=8):
     with open(dest, "wb") as f:
         f.truncate(size)
 
-    counter = [0]
-    lock = threading.Lock()
-    last = [0.0]
-
     seg = ((size + threads - 1) // threads + 1048575) // 1048576 * 1048576
     ranges = []
     s = 0
@@ -307,28 +352,57 @@ def http_download_parallel(url, dest, size=None, on_bytes=None, threads=8):
         ranges.append((s, min(size - 1, s + seg - 1)))
         s += seg
 
-    def add(n):
+    lock = threading.Lock()
+    last = [0.0]
+    abort = threading.Event()
+    counts = [0] * len(ranges)
+    failures = [None] * len(ranges)
+    no_range = []
+
+    def add(i, n):
+        report = None
         with lock:
-            counter[0] += n
+            counts[i] += n
             now = time.time()
             if on_bytes and now - last[0] > 3:
                 last[0] = now
-                on_bytes(min(counter[0], size), size)
+                report = (min(sum(counts), size), size)
+        if report:
+            on_bytes(*report)  # outside the lock: never block other download threads on HTTP
 
-    def worker(rng):
-        st, en = rng
+    def worker(i):
+        st, en = ranges[i]
         err = None
         for attempt in range(4):
+            if abort.is_set():
+                return
+            with lock:
+                counts[i] = 0  # retry starts the range over — don't double count progress
             try:
-                _range_download(url, dest, st, en, on_chunk=add)
+                _range_download(url, dest, st, en, on_chunk=lambda n: add(i, n), should_stop=abort.is_set)
+                return
+            except _NoRangeSupport as e:
+                no_range.append(e)
+                abort.set()
                 return
             except Exception as e:
                 err = e
-                time.sleep(1 + attempt)
-        raise RuntimeError(f"range {st}-{en}: {err}")
+                if abort.is_set():
+                    return
+                if attempt < 3:
+                    time.sleep(1 + attempt)
+        failures[i] = err
+        abort.set()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as ex:
-        list(ex.map(worker, ranges))
+        list(ex.map(worker, range(len(ranges))))
+
+    if no_range:
+        log("range not supported, falling back to single stream:", str(no_range[0])[:120])
+        return http_download(url, dest, on_bytes)
+    failed = [f"{ranges[i][0]}-{ranges[i][1]}: {failures[i]}" for i in range(len(ranges)) if failures[i]]
+    if failed:
+        raise RuntimeError("range download failed: " + failed[0][:220])
     if on_bytes:
         on_bytes(size, size)
     return dest
@@ -396,6 +470,8 @@ def _parse_media_playlist(text, base_url):
         if not line:
             continue
         if line.startswith("#EXT-X-MAP"):
+            if "BYTERANGE=" in line:
+                return None
             a = _m3u_attrs(line)
             if a.get("URI"):
                 init = urllib.parse.urljoin(base_url, a["URI"])
@@ -419,34 +495,52 @@ def _parse_media_playlist(text, base_url):
 
 def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
     paths = [os.path.join(workdir, f"{prefix}_{i:05d}.part") for i in range(len(urls))]
-    state = {"done": 0}
+    state = {"done": 0, "last": 0.0}
     lock = threading.Lock()
+    abort = threading.Event()
 
     def work(i):
+        if abort.is_set():
+            return
         url = urls[i]
         dest = paths[i]
         err = None
         for attempt in range(4):
+            if abort.is_set():
+                return
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
                 with urllib.request.urlopen(req, timeout=60) as r:
+                    if r.status != 200:
+                        raise RuntimeError(f"HTTP {r.status}")
+                    expected = int(r.headers.get("Content-Length") or 0)
                     data = r.read()
-                if not data:
-                    raise RuntimeError("empty segment")
+                if not data or (expected and len(data) != expected):
+                    raise RuntimeError(f"short segment {len(data)}/{expected}")
                 with open(dest, "wb") as f:
                     f.write(data)
+                report = None
                 with lock:
                     state["done"] += 1
-                    if on_progress and (state["done"] % 5 == 0 or state["done"] == len(urls)):
-                        on_progress(state["done"], len(urls))
+                    now = time.time()
+                    if on_progress and (now - state["last"] > 2.5 or state["done"] == len(urls)):
+                        state["last"] = now
+                        report = (state["done"], len(urls))
+                if report:
+                    on_progress(*report)  # outside the lock
                 return
             except Exception as e:
                 err = e
-                time.sleep(0.5 + attempt * 0.7)
-        raise RuntimeError(f"segment {i}: {err}")
+                if attempt < 3:
+                    time.sleep(0.5 + attempt * 0.7)
+        failure[0] = f"segment {i}: {err}"
+        abort.set()
 
+    failure = [None]
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(threads, len(urls)))) as ex:
         list(ex.map(work, range(len(urls))))
+    if failure[0]:
+        raise RuntimeError(failure[0])
     return paths
 
 
@@ -493,12 +587,15 @@ def _hls_parallel_direct(job, master_url, max_height, workdir):
 
     variants, audio_media = _parse_hls_master(text, master_url)
     if variants:
-        cands = [v for v in variants if not max_height or not v["h"] or v["h"] <= max_height] or variants
+        cands = [v for v in variants if not max_height or not v["h"] or v["h"] <= max_height]
+        if not cands:
+            # nothing <= requested cap: take the smallest available variant, never the biggest
+            cands = [min(variants, key=lambda v: (v["h"] or 10 ** 9, v["bw"]))]
 
         def score(v):
             grp = audio_media.get(v["audio"] or "") or []
             ok_default = (not v["audio"]) or any(a.get("DEFAULT") == "YES" for a in grp)
-            return (1 if ok_default else 0, v["h"], v["bw"])
+            return (v["h"], 1 if ok_default else 0, v["bw"])
 
         pick = max(cands, key=score)
         getext = _http_get_text
@@ -604,7 +701,15 @@ def prepare_direct_master(direct_url, max_height, workdir):
         i += 1
 
     if kept == 0:
-        out = lines
+        # no variants matched / no STREAM-INF parsed: still rewrite every URI to absolute
+        # (ffmpeg reads the local master.m3u8 from workdir, relative URIs would break)
+        out = []
+        for ln in lines:
+            s = ln.strip()
+            if s and not s.startswith("#"):
+                out.append(urllib.parse.urljoin(direct_url, s))
+            else:
+                out.append(re.sub(r'URI="([^"]+)"', lambda m: 'URI="' + urllib.parse.urljoin(direct_url, m.group(1)) + '"', ln))
     path = os.path.join(workdir, "master.m3u8")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(out))
@@ -632,9 +737,9 @@ def download_hls(job, workdir):
                     res = _hls_parallel_direct(job, url, mh, workdir)
                 except Exception as e:
                     log("hls parallel failed, falling back to ffmpeg:", repr(e)[:200])
-                    _cleanup_workdir_tmp(workdir)
                 if res:
                     return res, False
+                _cleanup_workdir_tmp(workdir)
                 master = prepare_direct_master(url, mh, workdir)
                 run_ffmpeg(["-http_persistent", "0", "-i", master, "-c", "copy", "-movflags", "+faststart", "-y", out])
             else:
@@ -671,11 +776,11 @@ def _pi(v, default=0):
         return default
 
 
-def _pick_inv_formats(data, want, base):
+def _pick_inv_formats(data, want, base, max_bytes=None):
     adaptive = data.get("adaptiveFormats") or []
 
     def absolute(u):
-        return u if u.startswith("http") else base + u
+        return u if u.startswith("http") else urllib.parse.urljoin(base + "/", u)
 
     auds = [f for f in adaptive if "audio" in (f.get("type") or "") and f.get("url")]
     if want == "mp3":
@@ -706,14 +811,25 @@ def _pick_inv_formats(data, want, base):
     if not vids:
         return False, None, None
     vids = [v for v in vids if v["h"] <= target_h] or vids
-    vids.sort(key=lambda v: (v["avc"], v["h"], v["bitrate"]), reverse=True)
-    pick_v = vids[0]
 
     am = [f for f in auds if "mp4" in (f.get("type") or "")]
     am.sort(key=lambda f: _pi(f.get("bitrate")), reverse=True)
     pick_a = None
     if am:
         pick_a = {"url": absolute(am[0]["url"]), "size": _pi(am[0].get("clen")) or None}
+
+    # Never pick a pair that cannot be sent as one Telegram file: fall down to a smaller variant.
+    if max_bytes and pick_a and pick_a.get("size"):
+        a_size = pick_a["size"]
+        fit = [v for v in vids if not v.get("size") or v["size"] + a_size <= max_bytes]
+        if not fit:
+            smallest = min(vids, key=lambda v: v.get("size") or 10 ** 18)
+            return False, {"too_big": True, "h": smallest["h"], "size": smallest.get("size")}, pick_a
+        vids = fit
+
+    # Height first, then codec preference (AVC plays everywhere), then bitrate.
+    vids.sort(key=lambda v: (v["h"], v["avc"], v["bitrate"]), reverse=True)
+    pick_v = vids[0]
     return False, pick_v, pick_a
 
 
@@ -727,7 +843,7 @@ def _range_ok(url):
         return False
 
 
-def resolve_youtube(job):
+def resolve_youtube(job, allow_direct=True):
     bases = [b.strip().rstrip("/") for b in CFG["INVIDIOUS_API_URLS"].split(",") if b.strip()]
     vid = job.get("videoId") or ""
     want = str(job.get("quality") or "720")
@@ -735,11 +851,12 @@ def resolve_youtube(job):
 
     for base in bases:
         try:
-            local_data = _inv_get(base, vid, True)
+            path_vid = urllib.parse.quote(str(vid), safe="")
+            local_data = _inv_get(base, path_vid, True)
             if not local_data or local_data.get("error"):
                 last_err = (local_data or {}).get("error") or "empty response"
                 continue
-            audio_only, pv, pa = _pick_inv_formats(local_data, want, base)
+            audio_only, pv, pa = _pick_inv_formats(local_data, want, base, MT_PROTO_LIMIT if want != "mp3" else None)
             if audio_only:
                 if not pa:
                     last_err = "no audio"
@@ -753,22 +870,28 @@ def resolve_youtube(job):
             if not pv or not pa:
                 last_err = "no formats"
                 continue
+            if pv.get("too_big"):
+                raise RuntimeError(
+                    f"видео {want}p ({max(1, (pv.get('size') or 0) // 1048576)} МБ + аудио) больше лимита Telegram 2 ГБ — выбери качество пониже"
+                )
 
             v_url, a_url = pv["url"], pa["url"]
             v_size, a_size = pv.get("size"), pa.get("size")
 
             # Invidious "non-local" response points at googlevideo CDN directly.
-            # If the GitHub runner IP is allowed to fetch it, downloads are way faster.
-            try:
-                direct_data = _inv_get(base, vid, False)
-                _, dv, da = _pick_inv_formats(direct_data, want, base)
-                if dv and da and _range_ok(dv["url"]):
-                    v_url, a_url = dv["url"], da["url"]
-                    v_size = dv.get("size") or v_size
-                    a_size = da.get("size") or a_size
-                    log("using direct googlevideo urls")
-            except Exception as e:
-                log("direct url probe failed:", str(e)[:140])
+            # Use it only if BOTH video and audio URLs answer Range from this runner;
+            # otherwise stay on the Invidious host (local) URLs for both.
+            if allow_direct:
+                try:
+                    direct_data = _inv_get(base, path_vid, False)
+                    _, dv, da = _pick_inv_formats(direct_data, want, base, MT_PROTO_LIMIT if want != "mp3" else None)
+                    if dv and da and not dv.get("too_big") and _range_ok(dv["url"]) and _range_ok(da["url"]):
+                        v_url, a_url = dv["url"], da["url"]
+                        v_size = dv.get("size") or v_size
+                        a_size = da.get("size") or a_size
+                        log("using direct googlevideo urls")
+                except Exception as e:
+                    log("direct url probe failed:", str(e)[:140])
 
             return {
                 "audio_only": False,
@@ -779,6 +902,8 @@ def resolve_youtube(job):
                 "audio_url": a_url,
                 "audio_size": a_size,
             }
+        except RuntimeError:
+            raise
         except Exception as e:
             last_err = f"{type(e).__name__}: {str(e)[:180]}"
     raise RuntimeError(f"Invidious: {last_err}")
@@ -786,47 +911,64 @@ def resolve_youtube(job):
 
 def download_youtube(job, workdir):
     out = os.path.join(workdir, "source.mp4")
+    vpath = os.path.join(workdir, "video.mp4")
+    apath = os.path.join(workdir, "audio.m4a")
     last_err = None
     for attempt in range(3):
-        set_status(job, f"🔎 Ищу поток: <b>{esc(job.get('title'))}</b>…")
+        set_status(job, f"🔎 Ищу поток: <b>{esc((job.get('title') or '')[:150])}</b>…")
         try:
-            info = resolve_youtube(job)
+            info = resolve_youtube(job, allow_direct=(attempt == 0))
 
             if info.get("audio_only"):
-                apath0 = os.path.join(workdir, "audio.m4a")
                 http_download_parallel(
-                    info["audio_url"], apath0, info.get("audio_size"),
+                    info["audio_url"], apath, info.get("audio_size"),
                     lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"),
                     threads=4,
                 )
-                return apath0, True
+                if os.path.getsize(apath) <= 0:
+                    raise RuntimeError("пустой аудиофайл")
+                return apath, True
 
-            vpath = os.path.join(workdir, "video.mp4")
-            apath = os.path.join(workdir, "audio.m4a")
             t0 = time.time()
-            set_status(job, f"⬇️ Скачиваю видео ({info.get('height', '?')}p)…")
-            http_download_parallel(
-                info["video_url"], vpath, info.get("video_size"),
-                lambda g, t: set_status(
-                    job,
-                    f"⬇️ Видео… {g // 1048576} МБ" + (f" / {t // 1048576} МБ" if t else ""),
-                ),
-                threads=8,
-            )
-            log(f"video downloaded in {time.time() - t0:.1f}s", os.path.getsize(vpath), "bytes")
+            v_size = info.get("video_size")
+            v_ready = bool(v_size and os.path.exists(vpath) and os.path.getsize(vpath) == v_size)
+            if not v_ready:
+                set_status(job, f"⬇️ Скачиваю видео ({info.get('height', '?')}p)…")
+                http_download_parallel(
+                    info["video_url"], vpath, v_size,
+                    lambda g, t: set_status(
+                        job,
+                        f"⬇️ Видео… {g // 1048576} МБ" + (f" / {t // 1048576} МБ" if t else ""),
+                    ),
+                    threads=8,
+                )
+                log(f"video downloaded in {time.time() - t0:.1f}s", os.path.getsize(vpath), "bytes")
+            else:
+                log("video already downloaded in a previous attempt, reusing")
             set_status(job, "⬇️ Скачиваю аудиодорожку…")
-            http_download_parallel(
-                info["audio_url"], apath, info.get("audio_size"),
-                lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"),
-                threads=4,
-            )
+            a_size = info.get("audio_size")
+            a_ready = bool(a_size and os.path.exists(apath) and os.path.getsize(apath) == a_size)
+            if not a_ready:
+                http_download_parallel(
+                    info["audio_url"], apath, a_size,
+                    lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"),
+                    threads=4,
+                )
             set_status(job, "🔗 Собираю видео…")
             run_ffmpeg(["-i", vpath, "-i", apath, "-c", "copy", "-movflags", "+faststart", "-y", out])
             return out, False
+        except RuntimeError as e:
+            last_err = e
+            log(f"youtube attempt {attempt + 1} failed:", repr(e)[:220])
+            if str(e).startswith("видео ") and "лимита Telegram" in str(e):
+                raise  # fatal: retrying won't make the file smaller
+            if attempt < 2:
+                time.sleep(2)
         except Exception as e:
             last_err = e
             log(f"youtube attempt {attempt + 1} failed:", repr(e)[:220])
-            time.sleep(2)
+            if attempt < 2:
+                time.sleep(2)
     raise RuntimeError(f"youtube: {last_err}")
 
 
@@ -842,7 +984,7 @@ def download_direct(job, workdir):
 # ---------------------------------------------------------------------------
 
 def tg_caption(title):
-    return f"<b>{esc(title)}</b>"[:1000]
+    return f"<b>{esc((title or '')[:900])}</b>"
 
 
 def ensure_telethon():
@@ -875,11 +1017,11 @@ def ensure_telethon():
 def upload_mtproto(job, path, audio_only, title):
     """Upload the whole file via MTProto (Telethon + bot token), up to 2 GB.
 
-    v3.1: concurrent SaveBigFilePart requests pipelined over one connection,
-    and the session string is cached in Redis (dl:tg:session) so the worker
-    does not re-auth (ImportBotAuthorization) on every run."""
+    v3.2: concurrent SaveBigFilePart requests pipelined over one connection,
+    session string cached in Redis (dl:tg:session) so there is no re-auth per
+    run; FloodWait-aware retries, part result checks, clean task shutdown."""
     ensure_telethon()
-    from telethon import TelegramClient
+    from telethon import TelegramClient, errors as tg_errors
     from telethon.sessions import StringSession
     from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
     from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo, InputFile, InputFileBig
@@ -894,6 +1036,8 @@ def upload_mtproto(job, path, audio_only, title):
     size = os.path.getsize(path)
     duration = int(probe_duration(path) or 0)
     width, height = (0, 0) if audio_only else probe_dims(path)
+    if not audio_only and (width <= 0 or height <= 0):
+        width, height = 1280, 720
     caption = tg_caption(title)
 
     part_size = 512 * 1024
@@ -908,35 +1052,60 @@ def upload_mtproto(job, path, audio_only, title):
     except Exception as e:
         log("tgget failed:", str(e)[:140])
 
+    def make_client(sess):
+        return TelegramClient(sess, api_id, api_hash, connection_retries=5, retry_delay=2)
+
+    async def start_fresh(client):
+        try:
+            await client.start(bot_token=CFG["BOT_TOKEN"])
+        except tg_errors.FloodWaitError as e:
+            wait = int(getattr(e, "seconds", 10)) + 5
+            log("auth flood wait, sleeping", wait, "s")
+            await asyncio.sleep(wait)
+            await client.start(bot_token=CFG["BOT_TOKEN"])
+
     async def run():
-        if saved_session:
-            client = TelegramClient(StringSession(saved_session), api_id, api_hash, connection_retries=5, retry_delay=2)
-            await client.connect()
-            ok = False
-            try:
-                ok = (await client.get_me()) is not None
-            except Exception as e:
-                log("saved session invalid:", type(e).__name__, str(e)[:120])
-            if not ok:
+        client = None
+        try:
+            if saved_session:
                 try:
-                    await client.disconnect()
-                except Exception:
-                    pass
-                client = TelegramClient(StringSession(), api_id, api_hash, connection_retries=5, retry_delay=2)
-                await client.start(bot_token=CFG["BOT_TOKEN"])
+                    client = make_client(StringSession(saved_session))
+                except Exception as e:
+                    log("bad saved session, ignoring:", repr(e)[:120])
+                    client = None
+            need_save = False
+            if client is None:
+                client = make_client(StringSession())
+                await start_fresh(client)
+                need_save = True
+            else:
+                await client.connect()
+                ok = False
                 try:
-                    app_api("tgset", {"session": client.session.save()})
+                    ok = (await client.get_me()) is not None
+                except tg_errors.AuthKeyError:
+                    ok = False
+                except Exception as e:
+                    # network hiccup etc. — don't burn a login, let the upload try
+                    log("session check failed non-auth:", type(e).__name__, str(e)[:120])
+                    ok = True
+                if not ok:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+                    client = make_client(StringSession())
+                    await start_fresh(client)
+                    need_save = True
+
+            if need_save:
+                try:
+                    sess_str = client.session.save()
+                    await asyncio.to_thread(app_api, "tgset", {"session": sess_str})
+                    log("tg session saved")
                 except Exception as e:
                     log("tgset failed:", str(e)[:140])
-        else:
-            client = TelegramClient(StringSession(), api_id, api_hash, connection_retries=5, retry_delay=2)
-            await client.start(bot_token=CFG["BOT_TOKEN"])
-            try:
-                app_api("tgset", {"session": client.session.save()})
-            except Exception as e:
-                log("tgset failed:", str(e)[:140])
 
-        try:
             state = {"done": 0}
 
             async def progress():
@@ -951,46 +1120,64 @@ def upload_mtproto(job, path, audio_only, title):
             q = asyncio.Queue()
             for i in range(parts):
                 q.put_nowait(i)
-            errors = []
+            abort = asyncio.Event()
+            errors_list = []
 
             async def uploader():
                 f = open(path, "rb")
                 try:
-                    while True:
+                    while not abort.is_set():
                         try:
                             idx = q.get_nowait()
                         except asyncio.QueueEmpty:
                             return
                         f.seek(idx * part_size)
                         data = f.read(part_size)
-                        for attempt in range(5):
+                        ok = False
+                        attempt = 0
+                        floods = 0
+                        while attempt < 4 and floods < 4 and not abort.is_set():
                             try:
                                 if is_big:
-                                    await client(SaveBigFilePartRequest(file_id, idx, parts, data))
+                                    res = await client(SaveBigFilePartRequest(file_id, idx, parts, data))
                                 else:
-                                    await client(SaveFilePartRequest(file_id, idx, data))
+                                    res = await client(SaveFilePartRequest(file_id, idx, data))
+                                if not res:
+                                    raise RuntimeError("part rejected by server")
                                 state["done"] += len(data)
+                                ok = True
                                 break
+                            except tg_errors.FloodWaitError as e:
+                                floods += 1
+                                wait = min(int(getattr(e, "seconds", 5)) + 1, 180)
+                                log("part", idx, "flood wait", wait)
+                                await asyncio.sleep(wait)
                             except Exception as e:
-                                name = type(e).__name__
-                                if "FloodWait" in name:
-                                    wait = getattr(e, "seconds", 5) + 1
-                                    log("part", idx, "flood wait", wait)
-                                    await asyncio.sleep(wait)
-                                else:
-                                    log("part", idx, "retry:", name, str(e)[:110])
+                                attempt += 1
+                                log("part", idx, "retry:", type(e).__name__, str(e)[:110])
+                                if attempt < 4:
                                     await asyncio.sleep(1 + attempt)
-                        else:
-                            errors.append(idx)
+                        if not ok:
+                            errors_list.append(idx)
+                            abort.set()
+                            return
                 finally:
                     f.close()
 
             t0 = time.time()
             pt = asyncio.create_task(progress())
-            await asyncio.gather(*[uploader() for _ in range(min(UPLOAD_PARALLEL, parts))])
-            pt.cancel()
-            if errors:
-                raise RuntimeError(f"upload parts failed: {errors[:5]} of {parts}")
+            tasks = [asyncio.create_task(uploader()) for _ in range(max(1, min(UPLOAD_PARALLEL, parts)))]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                pt.cancel()
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(pt, *tasks, return_exceptions=True)
+
+            if errors_list:
+                raise RuntimeError(f"upload parts failed: {errors_list[:5]} of {parts}")
             log(f"mtproto parts uploaded in {time.time() - t0:.1f}s ({size / 1048576 / max(0.1, time.time() - t0):.1f} MB/s)")
 
             fh = InputFileBig(file_id, parts, fname) if is_big else InputFile(file_id, parts, fname, "")
@@ -1000,14 +1187,33 @@ def upload_mtproto(job, path, audio_only, title):
             else:
                 attrs = [DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)]
                 mime = "video/mp4"
+
             ts = time.time()
-            await client.send_file(
-                int(job["chatId"]), fh, caption=caption, parse_mode="html",
-                attributes=attrs, mime_type=mime, supports_streaming=not audio_only,
-            )
+            for attempt in range(4):
+                try:
+                    await client.send_file(
+                        int(job["chatId"]), fh, caption=caption, parse_mode="html",
+                        attributes=attrs, mime_type=mime, supports_streaming=not audio_only,
+                    )
+                    break
+                except tg_errors.FloodWaitError as e:
+                    wait = int(getattr(e, "seconds", 5)) + 2
+                    log("send flood wait", wait)
+                    await asyncio.sleep(wait)
+                    if attempt == 3:
+                        raise
+                except Exception as e:
+                    if attempt == 3:
+                        raise
+                    log("send retry:", type(e).__name__, str(e)[:120])
+                    await asyncio.sleep(2 + attempt)
             log(f"mtproto message sent in {time.time() - ts:.1f}s")
         finally:
-            await client.disconnect()
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
 
     asyncio.run(run())
 
@@ -1048,6 +1254,8 @@ def upload_all(job, path, audio_only, title):
 def process(job):
     log("job", job.get("id"), job.get("type"), (job.get("title") or "")[:70])
     workdir = tempfile.mkdtemp(prefix="tgdl_")
+    ok = False
+    err_text = ""
     try:
         jtype = job.get("type")
         if jtype == "hls":
@@ -1061,19 +1269,30 @@ def process(job):
 
         title = job.get("title") or "Видео"
         upload_all(job, path, audio_only, title)
-        set_status(job, f"✅ Готово: <b>{esc(title)}</b>")
-        app_api("done", {"id": job.get("id"), "status": "done"})
+        ok = True
+        set_status(job, f"✅ Готово: <b>{esc(title[:400])}</b>")
     except Exception as e:
+        err_text = str(e)[:300]
         log("job failed:", repr(e))
         for line in traceback.format_exc().splitlines()[-8:]:
             log("  ", line)
-        set_status(job, f"❌ Не удалось скачать: {esc(str(e))[:350]}")
-        try:
-            app_api("done", {"id": job.get("id"), "status": "error", "error": str(e)[:300]})
-        except Exception:
-            pass
+        set_status(job, f"❌ Не удалось скачать: {esc(str(e)[:350])}")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+    # Report completion to the app. A failed report must never flip an already
+    # delivered file into an error; retry a few times and just log if it fails.
+    payload = {"id": job.get("id"), "status": "done" if ok else "error"}
+    if not ok:
+        payload["error"] = err_text
+    for attempt in range(4):
+        try:
+            app_api("done", payload)
+            return
+        except Exception as e:
+            log("done report failed:", str(e)[:140])
+            if attempt < 3:
+                time.sleep(1.5 * (attempt + 1))
 
 
 def main():
@@ -1085,10 +1304,17 @@ def main():
 
     idle_logged = False
     empty_polls = 0
+    loop_fails = 0
+    last_hb = 0.0
+    hb_name = os.environ.get("COMPUTERNAME") or os.environ.get("RUNNER_NAME") or "cloud"
     while True:
         try:
-            app_api("heartbeat", {"name": os.environ.get("COMPUTERNAME") or "cloud", "version": VERSION})
+            now = time.time()
+            if now - last_hb > 15:
+                app_api("heartbeat", {"name": hb_name, "version": VERSION})
+                last_hb = now
             resp = app_api("poll")
+            loop_fails = 0
             if isinstance(resp, dict) and isinstance(resp.get("tgApi"), dict):
                 CFG["TG_API_ID"] = str(resp["tgApi"].get("id") or CFG.get("TG_API_ID") or "")
                 CFG["TG_API_HASH"] = str(resp["tgApi"].get("hash") or CFG.get("TG_API_HASH") or "")
@@ -1111,7 +1337,11 @@ def main():
             log("stopped")
             return 0
         except Exception as e:
-            log("loop error:", e)
+            loop_fails += 1
+            log("loop error:", str(e)[:200], f"(fail {loop_fails})")
+            if drain and loop_fails >= 5:
+                log("too many loop errors, exiting")
+                return 1
             time.sleep(5)
 
 
