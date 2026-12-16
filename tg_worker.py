@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.1"
+VERSION = "5.2"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1703,10 +1703,10 @@ def upload_mtproto(job, path, audio_only, title):
                     import base64 as _b64
                     return {
                         "kind": "mtproto",
-                        "id": int(doc.id),
-                        "access_hash": int(doc.access_hash),
+                        "id": str(int(doc.id)),
+                        "access_hash": str(int(doc.access_hash)),
                         "file_reference": _b64.b64encode(bytes(doc.file_reference or b"")).decode("ascii"),
-                        "dc_id": int(getattr(doc, "dc_id", 0) or 0),
+                        "dc_id": str(int(getattr(doc, "dc_id", 0) or 0)),
                         "audioOnly": bool(audio_only),
                     }
             except Exception as e:
@@ -1835,7 +1835,7 @@ def send_cached_mtproto(job, title, cached):
     import base64 as _b64
     from telethon import TelegramClient
     from telethon.sessions import StringSession
-    from telethon.tl.types import InputDocument
+    from telethon.tl.types import InputDocument, InputMediaDocument
     try:
         api_id = int(str(CFG["TG_API_ID"]).strip())
         api_hash = str(CFG["TG_API_HASH"]).strip()
@@ -1865,7 +1865,7 @@ def send_cached_mtproto(job, title, cached):
             if await client.get_me() is None:
                 return False
             await client.send_file(
-                int(job["chatId"]), input_doc,
+                int(job["chatId"]), InputMediaDocument(input_doc),
                 caption=tg_caption(title), parse_mode="html",
             )
             return True
