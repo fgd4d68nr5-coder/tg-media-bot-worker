@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "4.7"
+VERSION = "4.8"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1134,14 +1134,38 @@ def _range_ok(url):
         return False
 
 
-def _ytdlp_extract(url):
+def ensure_ytdlp():
+    """Imports yt-dlp, installing it into .pylibs on first use (like ensure_telethon)."""
     target = os.path.join(BASE_DIR, ".pylibs")
     if os.path.isdir(target) and target not in sys.path:
         sys.path.insert(0, target)
     try:
-        import yt_dlp  # type: ignore
+        import yt_dlp  # noqa: F401
+        return True
     except Exception:
+        pass
+    os.makedirs(target, exist_ok=True)
+    if target not in sys.path:
+        sys.path.insert(0, target)
+    try:
+        log("installing yt-dlp into", target)
+        p = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+             "--target", target, "yt-dlp"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
+        )
+        log("pip yt-dlp rc:", p.returncode)
+        import yt_dlp  # noqa: F401
+        return True
+    except Exception as e:
+        log("yt-dlp install failed:", str(e)[:140])
+        return False
+
+
+def _ytdlp_extract(url):
+    if not ensure_ytdlp():
         return None
+    import yt_dlp  # type: ignore
     try:
         opts = {
             "quiet": True,
