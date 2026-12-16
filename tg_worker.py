@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.2"
+VERSION = "5.3"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -260,18 +260,65 @@ def send_file_botapi(job, method, path, caption, field="video", mime="video/mp4"
 # ffmpeg helpers
 # ---------------------------------------------------------------------------
 
-def run_ffmpeg(args, timeout=None):
+def _check_job_canceled(job):
+    jid = job.get("id") if job else None
+    if not jid:
+        return False
+    try:
+        resp = app_api("status", {"id": jid, "status": "processing"})
+    except Exception:
+        return False
+    return isinstance(resp, dict) and bool(resp.get("canceled"))
+
+
+def run_ffmpeg(args, timeout=None, job=None):
     timeout = timeout or 3600
     cmd = [CFG["FFMPEG"], "-hide_banner", "-loglevel", "error", "-nostdin"] + args
-    p = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-    )
+    if job is None:
+        p = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    else:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        t0 = time.time()
+        last_check = t0
+        out_s = err_s = ""
+        while True:
+            try:
+                out_s, err_s = proc.communicate(timeout=5)
+                break
+            except subprocess.TimeoutExpired:
+                now = time.time()
+                if now - t0 > timeout:
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=5)
+                    except Exception:
+                        pass
+                    raise RuntimeError("ffmpeg timeout")
+                if now - last_check >= 8:
+                    last_check = now
+                    if _check_job_canceled(job):
+                        proc.kill()
+                        try:
+                            proc.communicate(timeout=5)
+                        except Exception:
+                            pass
+                        raise JobCanceled("canceled")
+        p = subprocess.CompletedProcess(cmd, proc.returncode, out_s, err_s)
     if p.returncode != 0:
         raise RuntimeError((p.stderr or "").strip()[-500:] or f"ffmpeg exit {p.returncode}")
 
@@ -440,6 +487,9 @@ def http_download_parallel(url, dest, size=None, on_bytes=None, threads=8):
                 no_range.append(e)
                 abort.set()
                 return
+            except JobCanceled:
+                abort.set()
+                raise
             except Exception as e:
                 err = e
                 if abort.is_set():
@@ -862,19 +912,14 @@ def prepare_direct_master(direct_url, max_height, workdir, audio_index=None):
             num = re.search(r"(\d+)", nm.group(1)) if nm else None
             media.append((idx, int(num.group(1)) if num else None, "DEFAULT=YES" in ln.upper()))
     if media:
-        chosen = None
-        if audio_index is not None:
-            for pos, (_idx, num, _isdef) in enumerate(media):
-                if num == audio_index:
-                    chosen = pos
-                    break
-        if chosen is None:
+        chosen = 0
+        if audio_index is not None and 0 <= audio_index < len(media):
+            chosen = audio_index
+        else:
             for pos, (_idx, _num, isdef) in enumerate(media):
                 if isdef:
                     chosen = pos
                     break
-        if chosen is None:
-            chosen = 0
         for pos, (idx, _num, _isdef) in enumerate(media):
             ln = lines[idx]
             want_def = "YES" if pos == chosen else "NO"
@@ -885,42 +930,54 @@ def prepare_direct_master(direct_url, max_height, workdir, audio_index=None):
             if pos == chosen:
                 ln = re.sub(r"AUTOSELECT=(YES|NO)", "AUTOSELECT=YES", ln, flags=re.I)
             lines[idx] = ln
-    out = []
-    kept = 0
+    # Parse variant blocks and keep the highest one <= max_height (or the smallest if none fits)
+    stream_tags = []
     i = 0
     while i < len(lines):
-        line = lines[i]
-        if re.match(r"^#EXT-X-STREAM-INF", line, re.I):
-            mm = re.search(r"RESOLUTION=\d+x(\d+)", line, re.I)
-            h = int(mm.group(1)) if mm else 0
+        if re.match(r"^#EXT-X-STREAM-INF", lines[i], re.I):
             j = i + 1
             while j < len(lines) and (not lines[j].strip() or lines[j].strip().startswith("#")):
                 j += 1
             uri = lines[j].strip() if j < len(lines) else ""
-            if max_height and max_height > 0 and h and h > max_height:
-                i = j + 1
-                continue
-            out.append(line)
-            if uri and not uri.startswith("#"):
-                out.append(urllib.parse.urljoin(direct_url, uri))
-                kept += 1
-                i = j + 1
-                continue
-            i += 1
+            mm = re.search(r"RESOLUTION=\d+x(\d+)", lines[i], re.I)
+            h = int(mm.group(1)) if mm else 0
+            stream_tags.append((i, j, h, uri))
+            i = j + 1
             continue
-        out.append(re.sub(r'URI="([^"]+)"', lambda m: 'URI="' + urllib.parse.urljoin(direct_url, m.group(1)) + '"', line))
         i += 1
 
-    if kept == 0:
-        # no variants matched / no STREAM-INF parsed: still rewrite every URI to absolute
-        # (ffmpeg reads the local master.m3u8 from workdir, relative URIs would break)
-        out = []
-        for ln in lines:
-            s = ln.strip()
-            if s and not s.startswith("#"):
-                out.append(urllib.parse.urljoin(direct_url, s))
-            else:
-                out.append(re.sub(r'URI="([^"]+)"', lambda m: 'URI="' + urllib.parse.urljoin(direct_url, m.group(1)) + '"', ln))
+    chosen_tags = set()
+    if stream_tags:
+        cands = [v for v in stream_tags if not (max_height and max_height > 0 and v[2] and v[2] > max_height)]
+        if not cands:
+            cands = [min(stream_tags, key=lambda v: (v[2] or 10 ** 9, v[0]))]
+        best = max(cands, key=lambda v: (v[2] or 0, -v[0]))
+        chosen_tags = {best[0]}
+
+    chosen_uris = {v[1] for v in stream_tags if v[0] in chosen_tags}
+    skip_idx = set()
+    for (ti, uj, h, uri) in stream_tags:
+        if ti in chosen_tags:
+            continue
+        skip_idx.add(ti)
+        for k in range(ti + 1, min(uj + 1, len(lines))):
+            skip_idx.add(k)
+
+    out = []
+    for idx, ln in enumerate(lines):
+        if idx in skip_idx:
+            continue
+        if idx in chosen_uris:
+            st = ln.strip()
+            out.append(urllib.parse.urljoin(direct_url, st) if st else ln)
+            continue
+        if not stream_tags:
+            st = ln.strip()
+            if st and not st.startswith("#"):
+                out.append(urllib.parse.urljoin(direct_url, st))
+                continue
+        out.append(re.sub(r'URI="([^"]+)"', lambda m: 'URI="' + urllib.parse.urljoin(direct_url, m.group(1)) + '"', ln))
+
     path = os.path.join(workdir, "master.m3u8")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(out))
@@ -1031,7 +1088,7 @@ def download_hls(job, workdir):
                             "-rw_timeout", "30000000", "-http_persistent", "0",
                             "-user_agent", HLS_UA,
                             "-i", src, "-c", "copy", "-movflags", "+faststart", "-y", out],
-                           timeout=900)
+                           timeout=900, job=job)
                 if os.path.exists(out) and os.path.getsize(out) > 0:
                     log("hls download via", kind, os.path.getsize(out), "bytes")
                     return out, False
@@ -1893,6 +1950,10 @@ def process(job):
         title = job.get("title") or "Видео"
         served_from_cache = False
         cached = _cache_get(job)
+        if cached:
+            expected_audio = str(job.get("quality") or "") == "mp3"
+            if bool(cached.get("audioOnly")) != expected_audio:
+                cached = None
         if cached and cached.get("kind") == "botapi" and cached.get("fileId"):
             try:
                 set_status(job, f"⚡ Файл уже в Telegram — отправляю из кэша: <b>{esc(title[:200])}</b>")
