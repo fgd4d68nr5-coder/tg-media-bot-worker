@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "4.6"
+VERSION = "4.7"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -894,7 +894,7 @@ def prepare_direct_master(direct_url, max_height, workdir, audio_index=None):
             mm = re.search(r"RESOLUTION=\d+x(\d+)", line, re.I)
             h = int(mm.group(1)) if mm else 0
             j = i + 1
-            while j < len(lines) and not lines[j].strip():
+            while j < len(lines) and (not lines[j].strip() or lines[j].strip().startswith("#")):
                 j += 1
             uri = lines[j].strip() if j < len(lines) else ""
             if max_height and max_height > 0 and h and h > max_height:
@@ -1134,7 +1134,98 @@ def _range_ok(url):
         return False
 
 
+def _ytdlp_extract(url):
+    target = os.path.join(BASE_DIR, ".pylibs")
+    if os.path.isdir(target) and target not in sys.path:
+        sys.path.insert(0, target)
+    try:
+        import yt_dlp  # type: ignore
+    except Exception:
+        return None
+    try:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "noplaylist": True,
+            "socket_timeout": 30,
+            "extractor_args": {"youtube": {"player_client": ["android_vr", "web_safari", "tv"]}},
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False)
+    except Exception as e:
+        log("yt-dlp extract failed:", str(e)[:160])
+        return None
+
+
+def resolve_youtube_ytdlp(job):
+    """Primary YouTube resolver (yt-dlp); falls back to Invidious when unavailable."""
+    vid = job.get("videoId") or ""
+    if not re.match(r"^[A-Za-z0-9_-]{11}$", vid):
+        return None
+    want = str(job.get("quality") or "720")
+    data = _ytdlp_extract(f"https://www.youtube.com/watch?v={vid}")
+    if not data or data.get("_type") == "playlist":
+        return None
+    formats = data.get("formats") or []
+    title = data.get("title")
+    if want == "mp3":
+        auds = [f for f in formats if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none") and f.get("url")]
+        mp4a = [f for f in auds if "mp4" in (f.get("ext") or "")] or auds
+        mp4a.sort(key=lambda f: _pi(f.get("abr")) or _pi(f.get("tbr")), reverse=True)
+        if not mp4a:
+            return None
+        a = mp4a[0]
+        return {
+            "audio_only": True,
+            "title": title,
+            "audio_url": a["url"],
+            "audio_size": _pi(a.get("filesize")) or _pi(a.get("filesize_approx")) or None,
+        }
+    target_h = {"360": 360, "720": 720, "1080": 1080}.get(want, 720)
+    vids = [f for f in formats if f.get("vcodec") not in (None, "none") and f.get("url") and "mp4" in (f.get("ext") or "")]
+    cands = [f for f in vids if _pi(f.get("height")) and _pi(f.get("height")) <= target_h]
+    if not cands:
+        cands = [f for f in vids if _pi(f.get("height"))]
+    if not cands:
+        return None
+    best_h = max(_pi(f.get("height")) for f in cands)
+    top = [f for f in cands if _pi(f.get("height")) == best_h]
+    top.sort(key=lambda f: (0 if "avc1" in (f.get("vcodec") or "") else 1, -(_pi(f.get("tbr")) or _pi(f.get("bitrate")) or 0)))
+    v = top[0]
+    v_size = _pi(v.get("filesize")) or _pi(v.get("filesize_approx")) or None
+    auds = [f for f in formats if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none") and f.get("url")]
+    if not auds:
+        return None
+    mp4a = [f for f in auds if "mp4" in (f.get("ext") or "")] or auds
+    mp4a.sort(key=lambda f: _pi(f.get("abr")) or _pi(f.get("tbr")), reverse=True)
+    a = mp4a[0]
+    a_size = _pi(a.get("filesize")) or _pi(a.get("filesize_approx")) or None
+    if v_size and a_size and v_size + a_size > MT_PROTO_LIMIT:
+        raise RuntimeError(
+            f"видео {want}p ({max(1, (v_size + a_size) // 1048576)} МБ) больше лимита Telegram 2 ГБ — выбери качество пониже"
+        )
+    return {
+        "audio_only": False,
+        "title": title,
+        "height": _pi(v.get("height")),
+        "video_url": v["url"],
+        "video_size": v_size,
+        "audio_url": a["url"],
+        "audio_size": a_size,
+    }
+
+
 def resolve_youtube(job, allow_direct=True):
+    try:
+        yt = resolve_youtube_ytdlp(job)
+        if yt:
+            log("resolved via yt-dlp:", (yt.get("height") or "audio"), (yt.get("title") or "")[:60])
+            return yt
+    except RuntimeError:
+        raise
+    except Exception as e:
+        log("yt-dlp resolve failed:", str(e)[:140])
     bases = [b.strip().rstrip("/") for b in CFG["INVIDIOUS_API_URLS"].split(",") if b.strip()]
     vid = job.get("videoId") or ""
     want = str(job.get("quality") or "720")
@@ -1591,7 +1682,17 @@ def upload_all(job, path, audio_only, title):
             r = send_file_botapi(job, "sendVideo", path, caption, field="video", mime="video/mp4",
                                  extra={"supports_streaming": "true"})
         if r.get("ok"):
-            return
+            res_obj = r.get("result") or {}
+            fld = "audio" if audio_only else "video"
+            fid = (res_obj.get(fld) or {}).get("file_id") if isinstance(res_obj, dict) else None
+            if fid:
+                return {
+                    "kind": "botapi",
+                    "method": "sendAudio" if audio_only else "sendVideo",
+                    "fileId": str(fid),
+                    "audioOnly": bool(audio_only),
+                }
+            return None
         log("Bot API upload failed, trying MTProto:", r.get("description"))
 
     if not CFG["TG_API_ID"] or not CFG["TG_API_HASH"]:
@@ -1603,11 +1704,71 @@ def upload_all(job, path, audio_only, title):
     set_status(job, f"⬆️ Отправляю цельным файлом… ({max(1, size // 1048576)} МБ)")
     set_progress(job, 85, "upload")
     upload_mtproto(job, path, audio_only, title)
+    return None
 
 
 # ---------------------------------------------------------------------------
 # Job processing
 # ---------------------------------------------------------------------------
+
+def _cache_get(job):
+    key = str(job.get("fileKey") or "")
+    if not re.match(r"^[a-f0-9]{8,64}$", key):
+        return None
+    try:
+        r = app_api("filecacheget", {"key": key})
+        return (r or {}).get("data") or None
+    except Exception:
+        return None
+
+
+def _cache_put(job, data):
+    key = str(job.get("fileKey") or "")
+    if not re.match(r"^[a-f0-9]{8,64}$", key):
+        return
+    try:
+        app_api("filecache", {"key": key, "data": data})
+    except Exception as e:
+        log("filecache put failed:", str(e)[:110])
+
+
+def send_cached_botapi(job, title, audio_only, cached):
+    """Re-sends a file already known to Telegram Bot API by its file_id (no download, no upload)."""
+    file_id = cached.get("fileId")
+    method = cached.get("method") or ("sendAudio" if audio_only else "sendVideo")
+    if not file_id or method not in ("sendVideo", "sendAudio", "sendDocument"):
+        return False
+    payload = {
+        "chat_id": job["chatId"],
+        "caption": tg_caption(title)[:1024],
+        "parse_mode": "HTML",
+    }
+    if method == "sendVideo":
+        payload["video"] = file_id
+        payload["supports_streaming"] = True
+    elif method == "sendAudio":
+        payload["audio"] = file_id
+        payload["title"] = (title or "audio")[:60]
+    else:
+        payload["document"] = file_id
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{CFG['BOT_TOKEN']}/{method}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            j = json.loads(r.read().decode("utf-8"))
+            return bool(j.get("ok"))
+    except urllib.error.HTTPError as e:
+        try:
+            j = json.loads(e.read().decode("utf-8"))
+            return bool(j.get("ok"))
+        except Exception:
+            return False
+    except Exception:
+        return False
+
 
 def process(job):
     log("job", job.get("id"), job.get("type"), (job.get("title") or "")[:70])
@@ -1616,18 +1777,35 @@ def process(job):
     canceled = False
     err_text = ""
     try:
-        jtype = job.get("type")
-        if jtype == "hls":
-            path, audio_only = download_hls(job, workdir)
-        elif jtype == "youtube":
-            path, audio_only = download_youtube(job, workdir)
-        elif jtype == "direct":
-            path, audio_only = download_direct(job, workdir)
-        else:
-            raise RuntimeError("неизвестный тип задачи")
-
         title = job.get("title") or "Видео"
-        upload_all(job, path, audio_only, title)
+        served_from_cache = False
+        cached = _cache_get(job)
+        if cached and cached.get("kind") == "botapi" and cached.get("fileId"):
+            try:
+                set_status(job, f"⚡ Файл уже в Telegram — отправляю из кэша: <b>{esc(title[:200])}</b>")
+                set_progress(job, 85, "upload")
+                if send_cached_botapi(job, title, bool(cached.get("audioOnly")), cached):
+                    served_from_cache = True
+                    log("served from file cache (botapi):", job.get("fileKey"))
+            except JobCanceled:
+                raise
+            except Exception as e:
+                log("cached send failed, falling back to download:", str(e)[:140])
+
+        if not served_from_cache:
+            jtype = job.get("type")
+            if jtype == "hls":
+                path, audio_only = download_hls(job, workdir)
+            elif jtype == "youtube":
+                path, audio_only = download_youtube(job, workdir)
+            elif jtype == "direct":
+                path, audio_only = download_direct(job, workdir)
+            else:
+                raise RuntimeError("неизвестный тип задачи")
+
+            cache_info = upload_all(job, path, audio_only, title)
+            if cache_info:
+                _cache_put(job, cache_info)
         ok = True
         set_status(job, f"✅ Готово: <b>{esc(title[:400])}</b>")
     except JobCanceled:
@@ -1677,12 +1855,16 @@ def main():
     loop_fails = 0
     last_hb = 0.0
     hb_name = os.environ.get("COMPUTERNAME") or os.environ.get("RUNNER_NAME") or "cloud"
+    did_work = False
+    empty_since = 0.0
+    last_idle_hb = 0.0
+    try:
+        warm_s = int(os.environ.get("WORKER_WARM_SECONDS") or "40")
+    except Exception:
+        warm_s = 40
     while True:
         try:
             now = time.time()
-            if now - last_hb > 15:
-                app_api("heartbeat", {"name": hb_name, "version": VERSION})
-                last_hb = now
             resp = app_api("poll")
             loop_fails = 0
             if isinstance(resp, dict) and isinstance(resp.get("tgApi"), dict):
@@ -1692,10 +1874,32 @@ def main():
             if job:
                 idle_logged = False
                 empty_polls = 0
+                empty_since = 0.0
+                if now - last_hb > 15:
+                    app_api("heartbeat", {"name": hb_name, "version": VERSION})
+                    last_hb = now
                 process(job)
+                did_work = True
                 continue
             if drain:
                 empty_polls += 1
+                if empty_since == 0.0:
+                    empty_since = now
+                if did_work and (now - empty_since) <= warm_s:
+                    # Warm idle: advertise as an idle runner so new jobs reuse this runner
+                    # instead of spawning a cold GitHub run (saves ~30-40s per follow-up job).
+                    if now - last_idle_hb > 4:
+                        try:
+                            app_api("heartbeat", {"name": hb_name, "version": VERSION, "idle": True})
+                        except Exception:
+                            pass
+                        last_idle_hb = now
+                        last_hb = now
+                    if not idle_logged:
+                        log("warm idle: waiting", warm_s, "s for follow-up jobs…")
+                        idle_logged = True
+                    time.sleep(2)
+                    continue
                 if empty_polls >= 2:
                     log("queue empty, exiting")
                     return 0
