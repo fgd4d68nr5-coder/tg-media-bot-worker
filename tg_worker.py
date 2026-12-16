@@ -44,9 +44,14 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "4.5"
+VERSION = "4.6"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+class JobCanceled(Exception):
+    """Raised when the app reports the job as canceled (via a status response)."""
+    pass
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -177,10 +182,13 @@ def set_status(job, text):
 
 
 _progress_last = {}
+_progress_max = {}
 
 
 def set_progress(job, pct, stage=""):
-    """Pushes download/upload progress into the job record (visible in the Mini App queue)."""
+    """Pushes download/upload progress into the job record (visible in the Mini App queue).
+    Throttled: at most one request per 4s per stage. Raises JobCanceled when the server
+    says the job was canceled by the user."""
     jid = job.get("id")
     if not jid:
         return
@@ -188,16 +196,22 @@ def set_progress(job, pct, stage=""):
         pct = int(max(0, min(100, pct)))
     except Exception:
         return
+    prev_max = _progress_max.get(jid, 0)
+    if pct < prev_max:
+        pct = prev_max
     now = time.time()
     st = str(stage or "")[:40]
     last = _progress_last.get(jid)
     if last and now - last[0] < 4 and last[2] == st and pct < 100:
         return
     _progress_last[jid] = (now, pct, st)
+    _progress_max[jid] = pct
     try:
-        app_api("status", {"id": jid, "status": "processing", "progress": pct, "stage": st})
+        resp = app_api("status", {"id": jid, "status": "processing", "progress": pct, "stage": st})
     except Exception:
-        pass
+        return
+    if isinstance(resp, dict) and resp.get("canceled"):
+        raise JobCanceled("canceled")
 
 
 def send_file_botapi(job, method, path, caption, field="video", mime="video/mp4", extra=None):
@@ -596,7 +610,11 @@ def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
                 state["last"] = now
                 report = (state["done"], len(urls))
         if report:
-            on_progress(*report)  # outside the lock
+            try:
+                on_progress(*report)  # outside the lock
+            except JobCanceled:
+                abort.set()
+                raise
 
     def work(i):
         if abort.is_set():
@@ -631,6 +649,8 @@ def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
                 os.replace(tmp, dest)
                 report_done()
                 return
+            except JobCanceled:
+                raise
             except Exception as e:
                 err = e
                 _drop_keepalive()
@@ -684,12 +704,12 @@ def _cleanup_workdir_tmp(workdir, keep_parts=False):
         pass
 
 
-def _hls_pick_playlists(master_url, max_height, audio_index=None, audio_playlist_url=None):
+def _hls_pick_playlists(master_url, max_height, audio_index=None, audio_playlist_url=None, timeout=40):
     """Fetches the master + media playlists and picks the variant and audio track.
     audio_index: zero-based position in the master audio group (LordFilm voices).
     audio_playlist_url: explicit audio playlist overriding the master group (KinoPub aN.m3u8).
     Returns (pick, video_playlist, audio_playlist_or_None) or None when unsupported."""
-    text = _http_get_text(master_url)
+    text = _http_get_text(master_url, timeout=timeout)
     if "#EXTM3U" not in text:
         raise RuntimeError("direct master is not an m3u8 playlist")
     variants, audio_media = _parse_hls_master(text, master_url)
@@ -706,12 +726,12 @@ def _hls_pick_playlists(master_url, max_height, audio_index=None, audio_playlist
 
         pick = max(cands, key=score)
         v_url = pick["url"]
-        v_pl = _parse_media_playlist(_http_get_text(v_url), v_url)
+        v_pl = _parse_media_playlist(_http_get_text(v_url, timeout=timeout), v_url)
         if v_pl is None:
             return None
         a_pl = None
         if audio_playlist_url:
-            a_pl = _parse_media_playlist(_http_get_text(audio_playlist_url), audio_playlist_url)
+            a_pl = _parse_media_playlist(_http_get_text(audio_playlist_url, timeout=timeout), audio_playlist_url)
             if a_pl is None:
                 return None
         elif pick["audio"]:
@@ -722,7 +742,7 @@ def _hls_pick_playlists(master_url, max_height, audio_index=None, audio_playlist
                 a = grp[audio_index]
             else:
                 a = next((x for x in grp if x.get("DEFAULT") == "YES"), grp[0])
-            a_pl = _parse_media_playlist(_http_get_text(a["url"]), a["url"])
+            a_pl = _parse_media_playlist(_http_get_text(a["url"], timeout=timeout), a["url"])
             if a_pl is None:
                 return None
     else:
@@ -731,7 +751,7 @@ def _hls_pick_playlists(master_url, max_height, audio_index=None, audio_playlist
             return None
         a_pl = None
         if audio_playlist_url:
-            a_pl = _parse_media_playlist(_http_get_text(audio_playlist_url), audio_playlist_url)
+            a_pl = _parse_media_playlist(_http_get_text(audio_playlist_url, timeout=timeout), audio_playlist_url)
             if a_pl is None:
                 return None
         pick = {"h": 0}
@@ -816,6 +836,8 @@ def _hls_parallel_direct(job, master_url, max_height, workdir, thread_plan=None)
                     f"{len(a_pl['segments']) if a_pl else 0}, {os.path.getsize(out)} bytes in {time.time() - t0:.1f}s")
                 return out
             return None
+        except JobCanceled:
+            raise
         except Exception as e:
             last_err = e
             log(f"hls parallel attempt {attempt_idx + 1} failed (threads={threads}):", repr(e)[:200])
@@ -824,7 +846,7 @@ def _hls_parallel_direct(job, master_url, max_height, workdir, thread_plan=None)
     raise RuntimeError(f"parallel: {last_err}")
 
 
-def prepare_direct_master(direct_url, max_height, workdir):
+def prepare_direct_master(direct_url, max_height, workdir, audio_index=None):
     """Download the master playlist straight from the CDN, filter variants by
     max_height and make all URIs absolute, so ffmpeg reads it directly."""
     text = _http_get_text(direct_url)
@@ -832,6 +854,37 @@ def prepare_direct_master(direct_url, max_height, workdir):
         raise RuntimeError("direct master is not an m3u8 playlist")
 
     lines = text.splitlines()
+    # Pick the requested audio rendition: ffmpeg's HLS demuxer takes DEFAULT=YES.
+    media = []
+    for idx, ln in enumerate(lines):
+        if re.match(r"^#EXT-X-MEDIA:", ln, re.I) and "TYPE=AUDIO" in ln.upper():
+            nm = re.search(r'NAME="([^"]*)"', ln)
+            num = re.search(r"(\d+)", nm.group(1)) if nm else None
+            media.append((idx, int(num.group(1)) if num else None, "DEFAULT=YES" in ln.upper()))
+    if media:
+        chosen = None
+        if audio_index is not None:
+            for pos, (_idx, num, _isdef) in enumerate(media):
+                if num == audio_index:
+                    chosen = pos
+                    break
+        if chosen is None:
+            for pos, (_idx, _num, isdef) in enumerate(media):
+                if isdef:
+                    chosen = pos
+                    break
+        if chosen is None:
+            chosen = 0
+        for pos, (idx, _num, _isdef) in enumerate(media):
+            ln = lines[idx]
+            want_def = "YES" if pos == chosen else "NO"
+            if re.search(r"DEFAULT=(YES|NO)", ln, re.I):
+                ln = re.sub(r"DEFAULT=(YES|NO)", f"DEFAULT={want_def}", ln, flags=re.I)
+            else:
+                ln = ln.replace("#EXT-X-MEDIA:", f"#EXT-X-MEDIA:DEFAULT={want_def},", 1)
+            if pos == chosen:
+                ln = re.sub(r"AUTOSELECT=(YES|NO)", "AUTOSELECT=YES", ln, flags=re.I)
+            lines[idx] = ln
     out = []
     kept = 0
     i = 0
@@ -876,14 +929,23 @@ def prepare_direct_master(direct_url, max_height, workdir):
 
 def _hls_probe_direct(job, master_url, max_height):
     """Quick check whether the CDN serves our segments directly (token is UA-bound: HLS_UA).
-    Returns True only if the picked video playlist (+ audio) first segment answers 200."""
+    Total budget ~18s; returns True only if picked video + audio first segments answer 200."""
+    deadline = time.time() + 18.0
+
+    def remaining(cap=8.0):
+        return min(cap, max(2.0, deadline - time.time()))
+
     try:
+        if time.time() >= deadline:
+            return False
         audio_index = job.get("audioIndex")
         try:
             audio_index = int(audio_index) if audio_index is not None else None
         except Exception:
             audio_index = None
-        parsed = _hls_pick_playlists(master_url, max_height, audio_index, job.get("audioPlaylistUrl") or None)
+        parsed = _hls_pick_playlists(
+            master_url, max_height, audio_index, job.get("audioPlaylistUrl") or None, timeout=remaining(8.0)
+        )
         if not parsed:
             return False
         pick, v_pl, a_pl = parsed
@@ -894,7 +956,9 @@ def _hls_probe_direct(job, master_url, max_height):
         if a_pl and a_pl.get("segments"):
             checks.append(a_pl["segments"][0])
         for seg_url in checks:
-            status, clen, data = _http_get_keepalive(seg_url, timeout=25)
+            if time.time() >= deadline:
+                return False
+            status, clen, data = _http_get_keepalive(seg_url, timeout=remaining(8.0))
             if status != 200 or not data:
                 return False
         return True
@@ -921,7 +985,13 @@ def download_hls(job, workdir):
     parallel_attempts = []
     ffmpeg_attempts = []
     direct_ok = False
+    audio_idx = job.get("audioIndex")
+    try:
+        audio_idx = int(audio_idx) if audio_idx is not None else None
+    except Exception:
+        audio_idx = None
     if direct_url:
+        set_progress(job, 1, "probe")
         direct_ok = _hls_probe_direct(job, direct_url, mh)
         log("hls direct probe:", "ok" if direct_ok else "failed")
     if direct_ok:
@@ -943,6 +1013,8 @@ def download_hls(job, workdir):
                 res = _hls_parallel_direct(job, url, use_mh, workdir, thread_plan=plan)
                 if res:
                     return res, False
+            except JobCanceled:
+                raise
             except Exception as e:
                 last_err = e
                 log(f"hls parallel via {kind} failed:", repr(e)[:220])
@@ -952,7 +1024,7 @@ def download_hls(job, workdir):
                 _cleanup_workdir_tmp(workdir, keep_parts=True)
                 set_progress(job, 2, "ffmpeg")
                 if kind == "direct":
-                    src = prepare_direct_master(url, use_mh, workdir)
+                    src = prepare_direct_master(url, use_mh, workdir, audio_index=audio_idx)
                 else:
                     src = url
                 run_ffmpeg(["-protocol_whitelist", "file,http,https,tcp,tls,crypto",
@@ -963,6 +1035,8 @@ def download_hls(job, workdir):
                 if os.path.exists(out) and os.path.getsize(out) > 0:
                     log("hls download via", kind, os.path.getsize(out), "bytes")
                     return out, False
+            except JobCanceled:
+                raise
             except Exception as e:
                 last_err = e
                 log(f"hls ffmpeg via {kind} failed:", repr(e)[:220])
@@ -1139,6 +1213,7 @@ def download_youtube(job, workdir):
             info = resolve_youtube(job, allow_direct=(attempt == 0))
 
             if info.get("audio_only"):
+                set_progress(job, 3, "audio")
                 http_download_parallel(
                     info["audio_url"], apath, info.get("audio_size"),
                     lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"),
@@ -1155,14 +1230,13 @@ def download_youtube(job, workdir):
                 video_done = False
                 set_status(job, f"⬇️ Скачиваю видео ({info.get('height', '?')}p)…")
                 set_progress(job, 3, "video")
-                http_download_parallel(
-                    info["video_url"], vpath, v_size,
-                    lambda g, t: (
-                        set_status(job, f"⬇️ Видео… {g // 1048576} МБ" + (f" / {t // 1048576} МБ" if t else "")),
-                        set_progress(job, 5 + int(g * 65 / max(1, (t or v_size or 1))), "video"),
-                    ),
-                    threads=12,
-                )
+                def v_prog(g, t2, _vsize=v_size):
+                    total = t2 or _vsize or 0
+                    set_status(job, f"⬇️ Видео… {g // 1048576} МБ" + (f" / {total // 1048576} МБ" if total else ""))
+                    if total > 0:
+                        set_progress(job, 5 + int(g * 65 / total), "video")
+
+                http_download_parallel(info["video_url"], vpath, v_size, v_prog, threads=12)
                 video_done = True
                 log(f"video downloaded in {time.time() - t0:.1f}s", os.path.getsize(vpath), "bytes")
             else:
@@ -1172,15 +1246,22 @@ def download_youtube(job, workdir):
             a_ready = bool(audio_done and a_size and os.path.exists(apath) and os.path.getsize(apath) == a_size)
             if not a_ready:
                 audio_done = False
-                http_download_parallel(
-                    info["audio_url"], apath, a_size,
-                    lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"),
-                    threads=6,
-                )
+                set_progress(job, 70, "audio")
+
+                def a_prog(g, t2, _asize=a_size):
+                    set_status(job, f"⬇️ Аудио… {g // 1048576} МБ")
+                    total = t2 or _asize or 0
+                    if total > 0:
+                        set_progress(job, 70 + int(g * 12 / total), "audio")
+
+                http_download_parallel(info["audio_url"], apath, a_size, a_prog, threads=6)
                 audio_done = True
             set_status(job, "🔗 Собираю видео…")
+            set_progress(job, 84, "remux")
             run_ffmpeg(["-i", vpath, "-i", apath, "-c", "copy", "-movflags", "+faststart", "-y", out])
             return out, False
+        except JobCanceled:
+            raise
         except RuntimeError as e:
             last_err = e
             log(f"youtube attempt {attempt + 1} failed:", repr(e)[:220])
@@ -1200,13 +1281,16 @@ def download_direct(job, workdir):
     out = os.path.join(workdir, "source.mp4")
     set_status(job, f"⬇️ Скачиваю файл: <b>{esc(job.get('title'))}</b>…")
     set_progress(job, 3, "direct")
-    http_download(
-        job["url"], out,
-        lambda g, t: (
-            set_status(job, f"⬇️ Скачано {g // 1048576} МБ"),
-            set_progress(job, 5 + int(g * 78 / max(1, (t or 1))), "direct"),
-        ),
-    )
+
+    def on_prog(g, t):
+        set_status(job, f"⬇️ Скачано {g // 1048576} МБ")
+        if t and t > 0:
+            set_progress(job, 5 + int(g * 78 / t), "direct")
+        else:
+            # unknown Content-Length: keep an indeterminate-ish value instead of jumping to 100%
+            set_progress(job, 30, "direct")
+
+    http_download(job["url"], out, on_prog)
     return out, False
 
 
@@ -1368,7 +1452,12 @@ def upload_mtproto(job, path, audio_only, title):
                         set_status, job,
                         f"⬆️ Отправляю в Telegram… {pct}% ({state['done'] // 1048576}/{max(1, size // 1048576)} МБ)",
                     )
-                    await asyncio.to_thread(set_progress, job, 85 + int(pct * 14 / 100), "upload")
+                    try:
+                        await asyncio.to_thread(set_progress, job, 85 + int(pct * 14 / 100), "upload")
+                    except JobCanceled:
+                        state["canceled"] = True
+                        abort.set()
+                        return
 
             q = asyncio.Queue()
             for i in range(parts):
@@ -1441,6 +1530,8 @@ def upload_mtproto(job, path, audio_only, title):
                         t.cancel()
                 await asyncio.gather(pt, *tasks, return_exceptions=True)
 
+            if state.get("canceled"):
+                raise JobCanceled("canceled")
             if errors_list:
                 raise RuntimeError(f"upload parts failed: {errors_list[:5]} of {parts}")
             log(f"mtproto parts uploaded in {time.time() - t0:.1f}s ({size / 1048576 / max(0.1, time.time() - t0):.1f} MB/s)")
@@ -1491,6 +1582,7 @@ def upload_all(job, path, audio_only, title):
 
     if size <= BOT_API_LIMIT:
         set_status(job, f"⬆️ Отправляю в Telegram… ({max(1, size // 1048576)} МБ)")
+        set_progress(job, 90, "upload")
         caption = tg_caption(title)
         if audio_only:
             r = send_file_botapi(job, "sendAudio", path, caption, field="audio", mime="audio/mp4",
@@ -1509,6 +1601,7 @@ def upload_all(job, path, audio_only, title):
         )
 
     set_status(job, f"⬆️ Отправляю цельным файлом… ({max(1, size // 1048576)} МБ)")
+    set_progress(job, 85, "upload")
     upload_mtproto(job, path, audio_only, title)
 
 
@@ -1520,6 +1613,7 @@ def process(job):
     log("job", job.get("id"), job.get("type"), (job.get("title") or "")[:70])
     workdir = tempfile.mkdtemp(prefix="tgdl_")
     ok = False
+    canceled = False
     err_text = ""
     try:
         jtype = job.get("type")
@@ -1536,6 +1630,14 @@ def process(job):
         upload_all(job, path, audio_only, title)
         ok = True
         set_status(job, f"✅ Готово: <b>{esc(title[:400])}</b>")
+    except JobCanceled:
+        canceled = True
+        err_text = "canceled"
+        log("job canceled:", job.get("id"))
+        try:
+            set_status(job, "⏹ Скачивание отменено")
+        except Exception:
+            pass
     except Exception as e:
         err_text = str(e)[:300]
         log("job failed:", repr(e))
@@ -1547,9 +1649,12 @@ def process(job):
 
     # Report completion to the app. A failed report must never flip an already
     # delivered file into an error; retry a few times and just log if it fails.
-    payload = {"id": job.get("id"), "status": "done" if ok else "error"}
-    if not ok:
-        payload["error"] = err_text
+    if canceled:
+        payload = {"id": job.get("id"), "status": "canceled"}
+    else:
+        payload = {"id": job.get("id"), "status": "done" if ok else "error"}
+        if not ok:
+            payload["error"] = err_text
     for attempt in range(4):
         try:
             app_api("done", payload)
