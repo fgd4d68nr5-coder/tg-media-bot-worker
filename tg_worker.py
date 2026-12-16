@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "4.2"
+VERSION = "4.3"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -605,13 +605,20 @@ def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
             report_done()
             return
         err = None
-        for attempt in range(4):
+        # CDN / proxy hiccups (HTTP 410/502) are intermittent: retry the segment with backoff
+        # before failing the whole playlist, so one unlucky segment doesn't abort 800 others.
+        for attempt in range(7):
             if abort.is_set():
                 return
             try:
-                status, clen, data = _http_get_keepalive(url, timeout=60)
+                status, clen, data = _http_get_keepalive(url, timeout=45)
                 if status != 200:
-                    raise RuntimeError(f"HTTP {status}")
+                    snippet = ""
+                    try:
+                        snippet = data[:120].decode("utf-8", "replace") if data else ""
+                    except Exception:
+                        pass
+                    raise RuntimeError(f"HTTP {status} {snippet}".strip())
                 expected = int(clen or 0)
                 if not data or (expected and len(data) != expected):
                     raise RuntimeError(f"short segment {len(data)}/{expected}")
@@ -626,8 +633,8 @@ def _download_segments(urls, workdir, prefix, threads=16, on_progress=None):
                 _drop_keepalive()
                 if abort.is_set():
                     return
-                if attempt < 3:
-                    time.sleep(0.5 + attempt * 0.7)
+                if attempt < 6:
+                    time.sleep(min(4.0, 0.4 * (2 ** attempt)) + random.uniform(0.0, 0.3))
         failure[0] = f"segment {i}: {err}"
         abort.set()
 
@@ -908,7 +915,7 @@ def download_hls(job, workdir):
                 run_ffmpeg(["-protocol_whitelist", "file,http,https,tcp,tls,crypto",
                             "-rw_timeout", "30000000", "-http_persistent", "0",
                             "-i", src, "-c", "copy", "-movflags", "+faststart", "-y", out],
-                           timeout=1200)
+                           timeout=900)
                 if os.path.exists(out) and os.path.getsize(out) > 0:
                     log("hls download via", kind, os.path.getsize(out), "bytes")
                     return out, False
