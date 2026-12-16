@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.0"
+VERSION = "5.1"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1856,7 +1856,6 @@ def send_cached_mtproto(job, title, cached):
         id=int(cached["id"]),
         access_hash=int(cached["access_hash"]),
         file_reference=fref,
-        dc_id=int(cached.get("dc_id") or 2),
     )
 
     async def run():
