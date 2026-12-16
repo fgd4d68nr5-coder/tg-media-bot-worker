@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "4.9"
+VERSION = "5.0"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1677,9 +1677,10 @@ def upload_mtproto(job, path, audio_only, title):
                 mime = "video/mp4"
 
             ts = time.time()
+            sent_msg = None
             for attempt in range(4):
                 try:
-                    await client.send_file(
+                    sent_msg = await client.send_file(
                         int(job["chatId"]), fh, caption=caption, parse_mode="html",
                         attributes=attrs, mime_type=mime, supports_streaming=not audio_only,
                     )
@@ -1696,6 +1697,21 @@ def upload_mtproto(job, path, audio_only, title):
                     log("send retry:", type(e).__name__, str(e)[:120])
                     await asyncio.sleep(2 + attempt)
             log(f"mtproto message sent in {time.time() - ts:.1f}s")
+            try:
+                doc = getattr(getattr(sent_msg, "media", None), "document", None)
+                if doc is not None and getattr(doc, "id", None):
+                    import base64 as _b64
+                    return {
+                        "kind": "mtproto",
+                        "id": int(doc.id),
+                        "access_hash": int(doc.access_hash),
+                        "file_reference": _b64.b64encode(bytes(doc.file_reference or b"")).decode("ascii"),
+                        "dc_id": int(getattr(doc, "dc_id", 0) or 0),
+                        "audioOnly": bool(audio_only),
+                    }
+            except Exception as e:
+                log("doc cache capture failed:", str(e)[:100])
+            return None
         finally:
             for c in ([client] if client is not None else []) + extra_clients:
                 try:
@@ -1703,7 +1719,7 @@ def upload_mtproto(job, path, audio_only, title):
                 except Exception:
                     pass
 
-    asyncio.run(run())
+    return asyncio.run(run())
 
 
 def upload_all(job, path, audio_only, title):
@@ -1744,8 +1760,7 @@ def upload_all(job, path, audio_only, title):
 
     set_status(job, f"⬆️ Отправляю цельным файлом… ({max(1, size // 1048576)} МБ)")
     set_progress(job, 85, "upload")
-    upload_mtproto(job, path, audio_only, title)
-    return None
+    return upload_mtproto(job, path, audio_only, title)
 
 
 # ---------------------------------------------------------------------------
@@ -1811,12 +1826,70 @@ def send_cached_botapi(job, title, audio_only, cached):
         return False
 
 
+def send_cached_mtproto(job, title, cached):
+    """Re-sends a document Telegram already has via InputDocument (no download, no upload)."""
+    if cached.get("kind") != "mtproto" or not cached.get("id") or cached.get("access_hash") is None:
+        return False
+    ensure_telethon()
+    import asyncio
+    import base64 as _b64
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.tl.types import InputDocument
+    try:
+        api_id = int(str(CFG["TG_API_ID"]).strip())
+        api_hash = str(CFG["TG_API_HASH"]).strip()
+    except Exception:
+        return False
+    saved = ""
+    try:
+        saved = str((app_api("tgget") or {}).get("session") or "")
+    except Exception:
+        pass
+    if not saved:
+        return False
+    try:
+        fref = _b64.b64decode((cached.get("file_reference") or "").encode("ascii")) if cached.get("file_reference") else b""
+    except Exception:
+        fref = b""
+    input_doc = InputDocument(
+        id=int(cached["id"]),
+        access_hash=int(cached["access_hash"]),
+        file_reference=fref,
+        dc_id=int(cached.get("dc_id") or 2),
+    )
+
+    async def run():
+        client = TelegramClient(StringSession(saved), api_id, api_hash, connection_retries=3, retry_delay=1)
+        try:
+            await client.connect()
+            if await client.get_me() is None:
+                return False
+            await client.send_file(
+                int(job["chatId"]), input_doc,
+                caption=tg_caption(title), parse_mode="html",
+            )
+            return True
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    try:
+        return bool(asyncio.run(run()))
+    except Exception as e:
+        log("cached mtproto send failed:", type(e).__name__, str(e)[:140])
+        return False
+
+
 def process(job):
     log("job", job.get("id"), job.get("type"), (job.get("title") or "")[:70])
     workdir = tempfile.mkdtemp(prefix="tgdl_")
     ok = False
     canceled = False
     err_text = ""
+    diag = {"mode": "normal"}
     try:
         title = job.get("title") or "Видео"
         served_from_cache = False
@@ -1827,13 +1900,27 @@ def process(job):
                 set_progress(job, 85, "upload")
                 if send_cached_botapi(job, title, bool(cached.get("audioOnly")), cached):
                     served_from_cache = True
+                    diag["mode"] = "cache-botapi"
                     log("served from file cache (botapi):", job.get("fileKey"))
             except JobCanceled:
                 raise
             except Exception as e:
                 log("cached send failed, falling back to download:", str(e)[:140])
+        elif cached and cached.get("kind") == "mtproto" and cached.get("id"):
+            try:
+                set_status(job, f"⚡ Файл уже в Telegram — отправляю из кэша: <b>{esc(title[:200])}</b>")
+                set_progress(job, 85, "upload")
+                if send_cached_mtproto(job, title, cached):
+                    served_from_cache = True
+                    diag["mode"] = "cache-mtproto"
+                    log("served from file cache (mtproto):", job.get("fileKey"))
+            except JobCanceled:
+                raise
+            except Exception as e:
+                log("cached mtproto send failed, falling back to download:", str(e)[:140])
 
         if not served_from_cache:
+            t_dl = time.time()
             jtype = job.get("type")
             if jtype == "hls":
                 path, audio_only = download_hls(job, workdir)
@@ -1843,8 +1930,15 @@ def process(job):
                 path, audio_only = download_direct(job, workdir)
             else:
                 raise RuntimeError("неизвестный тип задачи")
-
+            diag["dlMs"] = int((time.time() - t_dl) * 1000)
+            try:
+                diag["bytes"] = os.path.getsize(path)
+            except Exception:
+                pass
+            t_up = time.time()
             cache_info = upload_all(job, path, audio_only, title)
+            diag["upMs"] = int((time.time() - t_up) * 1000)
+            diag["mode"] = (cache_info or {}).get("kind") or "upload"
             if cache_info:
                 _cache_put(job, cache_info)
         ok = True
@@ -1871,7 +1965,7 @@ def process(job):
     if canceled:
         payload = {"id": job.get("id"), "status": "canceled"}
     else:
-        payload = {"id": job.get("id"), "status": "done" if ok else "error"}
+        payload = {"id": job.get("id"), "status": "done" if ok else "error", "diag": diag}
         if not ok:
             payload["error"] = err_text
     for attempt in range(4):
