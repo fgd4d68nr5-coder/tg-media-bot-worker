@@ -44,7 +44,9 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "4.3"
+VERSION = "4.4"
+# interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
+HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -294,7 +296,7 @@ def probe_dims(path):
 # ---------------------------------------------------------------------------
 
 def http_download(url, dest, on_bytes=None, timeout=90):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": HLS_UA})
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
@@ -326,7 +328,7 @@ class _NoRangeSupport(Exception):
 
 
 def _range_download(url, dest, start, end, on_chunk=None, timeout=90, should_stop=None):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": f"bytes={start}-{end}"})
+    req = urllib.request.Request(url, headers={"User-Agent": HLS_UA, "Range": f"bytes={start}-{end}"})
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
@@ -368,7 +370,7 @@ def http_download_parallel(url, dest, size=None, on_bytes=None, threads=8):
         return http_download(url, dest, on_bytes)
 
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-1"})
+        req = urllib.request.Request(url, headers={"User-Agent": HLS_UA, "Range": "bytes=0-1"})
         with urllib.request.urlopen(req, timeout=30) as r:
             status = r.status
             cr = r.headers.get("Content-Range") or ""
@@ -453,7 +455,7 @@ def http_download_parallel(url, dest, size=None, on_bytes=None, threads=8):
 # ---------------------------------------------------------------------------
 
 def _http_get_text(url, timeout=40):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+    req = urllib.request.Request(url, headers={"User-Agent": HLS_UA, "Accept": "*/*"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "replace")
 
@@ -562,7 +564,7 @@ def _http_get_keepalive(url, timeout=60):
             c = http.client.HTTPConnection(u.netloc, timeout=timeout)
         conns[u.netloc] = c
     path = u.path + ("?" + u.query if u.query else "")
-    c.request("GET", path, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*", "Connection": "keep-alive"})
+    c.request("GET", path, headers={"User-Agent": HLS_UA, "Accept": "*/*", "Connection": "keep-alive"})
     r = c.getresponse()
     try:
         data = r.read()
@@ -914,6 +916,7 @@ def download_hls(job, workdir):
                     src = url
                 run_ffmpeg(["-protocol_whitelist", "file,http,https,tcp,tls,crypto",
                             "-rw_timeout", "30000000", "-http_persistent", "0",
+                            "-user_agent", HLS_UA,
                             "-i", src, "-c", "copy", "-movflags", "+faststart", "-y", out],
                            timeout=900)
                 if os.path.exists(out) and os.path.getsize(out) > 0:
@@ -936,7 +939,7 @@ def _inv_get(base, vid, local):
     q = "?local=true" if local else ""
     req = urllib.request.Request(
         f"{base}/api/v1/videos/{vid}{q}",
-        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+        headers={"User-Agent": HLS_UA, "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=40) as r:
         return json.loads(r.read().decode("utf-8"))
@@ -1008,7 +1011,7 @@ def _pick_inv_formats(data, want, base, max_bytes=None):
 
 def _range_ok(url):
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-1023"})
+        req = urllib.request.Request(url, headers={"User-Agent": HLS_UA, "Range": "bytes=0-1023"})
         with urllib.request.urlopen(req, timeout=12) as r:
             r.read(32)
             return r.status in (200, 206)
