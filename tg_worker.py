@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.9"
+VERSION = "4.0"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -172,6 +172,29 @@ def set_status(job, text):
                     _status_block_until[0] = time.time() + float(ra)
                 except Exception:
                     pass
+
+
+_progress_last = {}
+
+
+def set_progress(job, pct, stage=""):
+    """Pushes download/upload progress into the job record (visible in the Mini App queue)."""
+    jid = job.get("id")
+    if not jid:
+        return
+    try:
+        pct = int(max(0, min(100, pct)))
+    except Exception:
+        return
+    now = time.time()
+    last = _progress_last.get(jid)
+    if last and now - last < 4 and pct < 100:
+        return
+    _progress_last[jid] = now
+    try:
+        app_api("status", {"id": jid, "status": "processing", "progress": pct, "stage": str(stage or "")[:40]})
+    except Exception:
+        pass
 
 
 def send_file_botapi(job, method, path, caption, field="video", mime="video/mp4", extra=None):
@@ -705,12 +728,12 @@ def _hls_pick_playlists(master_url, max_height, audio_index=None, audio_playlist
     return pick, v_pl, a_pl
 
 
-def _hls_parallel_direct(job, master_url, max_height, workdir):
+def _hls_parallel_direct(job, master_url, max_height, workdir, thread_plan=None):
     """Parallel HLS download: pick best variant <= max_height, pull the video
     playlist and the default audio playlist, download all segments with a
     thread pool, concat and remux with ffmpeg -c copy.
 
-    Two attempts: first with DL_THREADS, then with 4 threads after re-fetching
+    Two attempts: first with HLS_THREADS, then with fewer threads after re-fetching
     the playlists (fresh CDN tokens). Segments finished by the first attempt
     are reused, only the missing ones are downloaded again.
     Returns output path, or None when the playlist shape is unsupported."""
@@ -722,7 +745,8 @@ def _hls_parallel_direct(job, master_url, max_height, workdir):
     except Exception:
         audio_index = None
     audio_playlist_url = job.get("audioPlaylistUrl") or None
-    for attempt_idx, threads in enumerate((HLS_THREADS, max(8, HLS_THREADS // 2))):
+    plan = thread_plan or (HLS_THREADS, max(8, HLS_THREADS // 2))
+    for attempt_idx, threads in enumerate(plan):
         try:
             parsed = _hls_pick_playlists(master_url, max_height, audio_index, audio_playlist_url)
             if parsed is None:
@@ -733,9 +757,11 @@ def _hls_parallel_direct(job, master_url, max_height, workdir):
 
             def prog_v(done, total):
                 set_status(job, f"⬇️ Скачиваю поток{qlabel}: <b>{title}</b>… {int(done * 100 / total)}%")
+                set_progress(job, 5 + int(done * 65 / max(1, total)), "video")
 
             if attempt_idx == 0:
                 set_status(job, f"⬇️ Скачиваю поток{qlabel}: <b>{title}</b>…")
+                set_progress(job, 3, "video")
             log(f"hls parallel: {len(v_pl['segments'])} video segments, threads={threads}, attempt={attempt_idx + 1}")
             v_paths = _download_segments(v_pl["segments"], workdir, "v", threads=threads, on_progress=prog_v)
 
@@ -753,6 +779,7 @@ def _hls_parallel_direct(job, master_url, max_height, workdir):
             if a_pl:
                 def prog_a(done, total):
                     set_status(job, f"⬇️ Аудиодорожка: <b>{title}</b>… {int(done * 100 / total)}%")
+                    set_progress(job, 70 + int(done * 12 / max(1, total)), "audio")
 
                 if attempt_idx == 0:
                     set_status(job, f"⬇️ Аудиодорожка: <b>{title}</b>…")
@@ -768,6 +795,7 @@ def _hls_parallel_direct(job, master_url, max_height, workdir):
 
             out = os.path.join(workdir, "source.mp4")
             set_status(job, f"🔗 Собираю видео: <b>{title}</b>…")
+            set_progress(job, 84, "remux")
             if a_stream:
                 run_ffmpeg(["-i", v_stream, "-i", a_stream, "-map", "0:v:0", "-map", "1:a:0",
                             "-c", "copy", "-movflags", "+faststart", "-y", out])
@@ -867,6 +895,15 @@ def download_hls(job, workdir):
                 run_ffmpeg(["-protocol_whitelist", "file,http,https,tcp,tls,crypto",
                             "-http_persistent", "0", "-i", master, "-c", "copy", "-movflags", "+faststart", "-y", out])
             else:
+                # Through the bot's proxy: parallel segments first, single-stream ffmpeg as the last resort
+                res = None
+                try:
+                    res = _hls_parallel_direct(job, url, 0, workdir, thread_plan=(12, 6))
+                except Exception as e:
+                    log("hls proxy parallel failed, falling back to ffmpeg:", repr(e)[:200])
+                if res:
+                    return res, False
+                _cleanup_workdir_tmp(workdir)
                 run_ffmpeg(["-protocol_whitelist", "file,http,https,tcp,tls,crypto",
                             "-http_persistent", "0", "-i", url, "-c", "copy", "-movflags", "+faststart", "-y", out])
             if os.path.exists(out) and os.path.getsize(out) > 0:
@@ -1064,11 +1101,12 @@ def download_youtube(job, workdir):
             if not v_ready:
                 video_done = False
                 set_status(job, f"⬇️ Скачиваю видео ({info.get('height', '?')}p)…")
+                set_progress(job, 3, "video")
                 http_download_parallel(
                     info["video_url"], vpath, v_size,
-                    lambda g, t: set_status(
-                        job,
-                        f"⬇️ Видео… {g // 1048576} МБ" + (f" / {t // 1048576} МБ" if t else ""),
+                    lambda g, t: (
+                        set_status(job, f"⬇️ Видео… {g // 1048576} МБ" + (f" / {t // 1048576} МБ" if t else "")),
+                        set_progress(job, 5 + int(g * 65 / max(1, (t or v_size or 1))), "video"),
                     ),
                     threads=12,
                 )
@@ -1108,7 +1146,14 @@ def download_youtube(job, workdir):
 def download_direct(job, workdir):
     out = os.path.join(workdir, "source.mp4")
     set_status(job, f"⬇️ Скачиваю файл: <b>{esc(job.get('title'))}</b>…")
-    http_download(job["url"], out, lambda g, t: set_status(job, f"⬇️ Скачано {g // 1048576} МБ"))
+    set_progress(job, 3, "direct")
+    http_download(
+        job["url"], out,
+        lambda g, t: (
+            set_status(job, f"⬇️ Скачано {g // 1048576} МБ"),
+            set_progress(job, 5 + int(g * 78 / max(1, (t or 1))), "direct"),
+        ),
+    )
     return out, False
 
 
@@ -1270,6 +1315,7 @@ def upload_mtproto(job, path, audio_only, title):
                         set_status, job,
                         f"⬆️ Отправляю в Telegram… {pct}% ({state['done'] // 1048576}/{max(1, size // 1048576)} МБ)",
                     )
+                    await asyncio.to_thread(set_progress, job, 85 + int(pct * 14 / 100), "upload")
 
             q = asyncio.Queue()
             for i in range(parts):
