@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "4.0"
+VERSION = "4.2"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -868,56 +868,56 @@ def download_hls(job, workdir):
     out = os.path.join(workdir, "source.mp4")
     set_status(job, f"⬇️ Скачиваю поток: <b>{esc((job.get('title') or '')[:150])}</b>…")
 
-    attempts = []
-    if job.get("directUrl"):
-        attempts.append(("direct", job.get("directUrl"), int(job.get("maxHeight") or 0)))
-    attempts.append(("proxy", job.get("url"), 0))
+    proxy_url = job.get("url") or None
+    direct_url = job.get("directUrl") or None
+    mh = int(job.get("maxHeight") or 0)
+
+    # The bot's proxy (url) is tried first: the CDN rejects full segment requests from cloud
+    # runners (interkh HTTP 410), so directUrl is only a fallback. Parallel segment download
+    # comes before any single-stream ffmpeg attempt, so a stalled ffmpeg can't pin the job at 3%.
+    parallel_attempts = []
+    ffmpeg_attempts = []
+    if proxy_url:
+        parallel_attempts.append(("proxy", proxy_url, 0, (16, 8)))
+        ffmpeg_attempts.append(("proxy", proxy_url, 0))
+    if direct_url:
+        parallel_attempts.append(("direct", direct_url, mh, None))
+        ffmpeg_attempts.append(("direct", direct_url, mh))
 
     last_err = None
     for round_idx in range(2):
-      for kind, url, mh in attempts:
-        if not url:
-            continue
-        try:
-            _cleanup_workdir_tmp(workdir)
-            if kind == "direct":
-                res = None
-                try:
-                    res = _hls_parallel_direct(job, url, mh, workdir)
-                except Exception as e:
-                    log("hls parallel failed, falling back to ffmpeg:", repr(e)[:200])
+        for kind, url, use_mh, plan in parallel_attempts:
+            try:
+                _cleanup_workdir_tmp(workdir)
+                set_progress(job, 2, kind)
+                res = _hls_parallel_direct(job, url, use_mh, workdir, thread_plan=plan)
                 if res:
                     return res, False
-                _cleanup_workdir_tmp(workdir)
-                master = prepare_direct_master(url, mh, workdir)
-                # ffmpeg >= 7 restricts protocols for a locally-read HLS playlist
-                # (default whitelist is file,crypto,data) — allow HTTPS segments explicitly.
-                run_ffmpeg(["-protocol_whitelist", "file,http,https,tcp,tls,crypto",
-                            "-http_persistent", "0", "-i", master, "-c", "copy", "-movflags", "+faststart", "-y", out])
-            else:
-                # Through the bot's proxy: parallel segments first, single-stream ffmpeg as the last resort
-                set_progress(job, 2, "proxy")
-                res = None
-                try:
-                    res = _hls_parallel_direct(job, url, 0, workdir, thread_plan=(12, 6))
-                except Exception as e:
-                    log("hls proxy parallel failed, falling back to ffmpeg:", repr(e)[:200])
-                if res:
-                    return res, False
-                _cleanup_workdir_tmp(workdir)
+            except Exception as e:
+                last_err = e
+                log(f"hls parallel via {kind} failed:", repr(e)[:220])
+                _cleanup_workdir_tmp(workdir, keep_parts=True)
+        for kind, url, use_mh in ffmpeg_attempts:
+            try:
+                _cleanup_workdir_tmp(workdir, keep_parts=True)
                 set_progress(job, 2, "ffmpeg")
+                if kind == "direct":
+                    src = prepare_direct_master(url, use_mh, workdir)
+                else:
+                    src = url
                 run_ffmpeg(["-protocol_whitelist", "file,http,https,tcp,tls,crypto",
-                            "-http_persistent", "0", "-i", url, "-c", "copy", "-movflags", "+faststart", "-y", out])
-            if os.path.exists(out) and os.path.getsize(out) > 0:
-                log("hls download via", kind, os.path.getsize(out), "bytes")
-                return out, False
-        except Exception as e:
-            last_err = e
-            log(f"hls via {kind} failed:", repr(e)[:220])
-      if round_idx == 0:
-          # CDN/DNS hiccups: give the whole direct->proxy chain one more try
-          log("hls retry round 2 after 3s:", repr(last_err)[:160])
-          time.sleep(3)
+                            "-rw_timeout", "30000000", "-http_persistent", "0",
+                            "-i", src, "-c", "copy", "-movflags", "+faststart", "-y", out],
+                           timeout=1200)
+                if os.path.exists(out) and os.path.getsize(out) > 0:
+                    log("hls download via", kind, os.path.getsize(out), "bytes")
+                    return out, False
+            except Exception as e:
+                last_err = e
+                log(f"hls ffmpeg via {kind} failed:", repr(e)[:220])
+        if round_idx == 0:
+            log("hls retry round 2 after 3s:", repr(last_err)[:160])
+            time.sleep(3)
     raise RuntimeError(f"hls: {last_err}")
 
 
