@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "3.8"
+VERSION = "3.9"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
 MT_PROTO_LIMIT = 2000 * 1024 * 1024     # Telegram MTProto upload limit (2 GB)
 
@@ -651,10 +651,11 @@ def _cleanup_workdir_tmp(workdir, keep_parts=False):
         pass
 
 
-def _hls_pick_playlists(master_url, max_height):
-    """Fetches the master + media playlists and picks the variant and default
-    audio track. Returns (pick, video_playlist, audio_playlist_or_None) or None
-    when the playlist shape is unsupported."""
+def _hls_pick_playlists(master_url, max_height, audio_index=None, audio_playlist_url=None):
+    """Fetches the master + media playlists and picks the variant and audio track.
+    audio_index: zero-based position in the master audio group (LordFilm voices).
+    audio_playlist_url: explicit audio playlist overriding the master group (KinoPub aN.m3u8).
+    Returns (pick, video_playlist, audio_playlist_or_None) or None when unsupported."""
     text = _http_get_text(master_url)
     if "#EXTM3U" not in text:
         raise RuntimeError("direct master is not an m3u8 playlist")
@@ -676,11 +677,18 @@ def _hls_pick_playlists(master_url, max_height):
         if v_pl is None:
             return None
         a_pl = None
-        if pick["audio"]:
+        if audio_playlist_url:
+            a_pl = _parse_media_playlist(_http_get_text(audio_playlist_url), audio_playlist_url)
+            if a_pl is None:
+                return None
+        elif pick["audio"]:
             grp = audio_media.get(pick["audio"]) or []
             if not grp:
                 return None
-            a = next((x for x in grp if x.get("DEFAULT") == "YES"), grp[0])
+            if audio_index is not None and 0 <= audio_index < len(grp):
+                a = grp[audio_index]
+            else:
+                a = next((x for x in grp if x.get("DEFAULT") == "YES"), grp[0])
             a_pl = _parse_media_playlist(_http_get_text(a["url"]), a["url"])
             if a_pl is None:
                 return None
@@ -689,6 +697,10 @@ def _hls_pick_playlists(master_url, max_height):
         if v_pl is None:
             return None
         a_pl = None
+        if audio_playlist_url:
+            a_pl = _parse_media_playlist(_http_get_text(audio_playlist_url), audio_playlist_url)
+            if a_pl is None:
+                return None
         pick = {"h": 0}
     return pick, v_pl, a_pl
 
@@ -704,9 +716,15 @@ def _hls_parallel_direct(job, master_url, max_height, workdir):
     Returns output path, or None when the playlist shape is unsupported."""
     title = esc((job.get("title") or "")[:200])
     last_err = None
+    audio_index = job.get("audioIndex")
+    try:
+        audio_index = int(audio_index) if audio_index is not None else None
+    except Exception:
+        audio_index = None
+    audio_playlist_url = job.get("audioPlaylistUrl") or None
     for attempt_idx, threads in enumerate((HLS_THREADS, max(8, HLS_THREADS // 2))):
         try:
-            parsed = _hls_pick_playlists(master_url, max_height)
+            parsed = _hls_pick_playlists(master_url, max_height, audio_index, audio_playlist_url)
             if parsed is None:
                 return None
             pick, v_pl, a_pl = parsed
