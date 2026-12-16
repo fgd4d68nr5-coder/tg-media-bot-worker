@@ -188,9 +188,9 @@ def set_progress(job, pct, stage=""):
         return
     now = time.time()
     last = _progress_last.get(jid)
-    if last and now - last < 4 and pct < 100:
+    if last and now - last[0] < 4 and last[1] == pct:
         return
-    _progress_last[jid] = now
+    _progress_last[jid] = (now, pct)
     try:
         app_api("status", {"id": jid, "status": "processing", "progress": pct, "stage": str(stage or "")[:40]})
     except Exception:
@@ -896,6 +896,7 @@ def download_hls(job, workdir):
                             "-http_persistent", "0", "-i", master, "-c", "copy", "-movflags", "+faststart", "-y", out])
             else:
                 # Through the bot's proxy: parallel segments first, single-stream ffmpeg as the last resort
+                set_progress(job, 2, "proxy")
                 res = None
                 try:
                     res = _hls_parallel_direct(job, url, 0, workdir, thread_plan=(12, 6))
@@ -904,6 +905,7 @@ def download_hls(job, workdir):
                 if res:
                     return res, False
                 _cleanup_workdir_tmp(workdir)
+                set_progress(job, 2, "ffmpeg")
                 run_ffmpeg(["-protocol_whitelist", "file,http,https,tcp,tls,crypto",
                             "-http_persistent", "0", "-i", url, "-c", "copy", "-movflags", "+faststart", "-y", out])
             if os.path.exists(out) and os.path.getsize(out) > 0:
