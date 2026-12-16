@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "4.8"
+VERSION = "4.9"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -381,7 +381,7 @@ def _range_download(url, dest, start, end, on_chunk=None, timeout=90, should_sto
 
 def http_download_parallel(url, dest, size=None, on_bytes=None, threads=8):
     """Downloads a file with N parallel HTTP Range connections (much faster than one stream)."""
-    if not size or size < 8 * 1024 * 1024 or threads <= 1:
+    if not size or size < 1 * 1024 * 1024 or threads <= 1:
         return http_download(url, dest, on_bytes)
 
     try:
@@ -1182,6 +1182,17 @@ def _ytdlp_extract(url):
         return None
 
 
+def _quick_range_probe(url, timeout=7):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": HLS_UA, "Range": "bytes=0-65535"})
+        t0 = time.time()
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read(65536)
+            return r.status in (200, 206) and len(data) > 0 and (time.time() - t0) < 6.0
+    except Exception:
+        return False
+
+
 def resolve_youtube_ytdlp(job):
     """Primary YouTube resolver (yt-dlp); falls back to Invidious when unavailable."""
     vid = job.get("videoId") or ""
@@ -1200,6 +1211,8 @@ def resolve_youtube_ytdlp(job):
         if not mp4a:
             return None
         a = mp4a[0]
+        if not _quick_range_probe(a["url"]):
+            return None
         return {
             "audio_only": True,
             "title": title,
@@ -1229,6 +1242,10 @@ def resolve_youtube_ytdlp(job):
         raise RuntimeError(
             f"видео {want}p ({max(1, (v_size + a_size) // 1048576)} МБ) больше лимита Telegram 2 ГБ — выбери качество пониже"
         )
+    if not _quick_range_probe(v["url"]) or not _quick_range_probe(a["url"]):
+        log("yt-dlp urls failed quick probe, trying Invidious")
+        return None
+    log("yt-dlp picked", _pi(v.get("height")), "p, vsize", v_size, "asize", a_size)
     return {
         "audio_only": False,
         "title": title,
