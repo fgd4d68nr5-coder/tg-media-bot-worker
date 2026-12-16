@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "4.4"
+VERSION = "4.5"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 BOT_API_LIMIT = 48 * 1024 * 1024        # Bot API path threshold
@@ -189,12 +189,13 @@ def set_progress(job, pct, stage=""):
     except Exception:
         return
     now = time.time()
+    st = str(stage or "")[:40]
     last = _progress_last.get(jid)
-    if last and now - last[0] < 4 and last[1] == pct:
+    if last and now - last[0] < 4 and last[2] == st and pct < 100:
         return
-    _progress_last[jid] = (now, pct)
+    _progress_last[jid] = (now, pct, st)
     try:
-        app_api("status", {"id": jid, "status": "processing", "progress": pct, "stage": str(stage or "")[:40]})
+        app_api("status", {"id": jid, "status": "processing", "progress": pct, "stage": st})
     except Exception:
         pass
 
@@ -873,6 +874,39 @@ def prepare_direct_master(direct_url, max_height, workdir):
     return path
 
 
+def _hls_probe_direct(job, master_url, max_height):
+    """Quick check whether the CDN serves our segments directly (token is UA-bound: HLS_UA).
+    Returns True only if the picked video playlist (+ audio) first segment answers 200."""
+    try:
+        audio_index = job.get("audioIndex")
+        try:
+            audio_index = int(audio_index) if audio_index is not None else None
+        except Exception:
+            audio_index = None
+        parsed = _hls_pick_playlists(master_url, max_height, audio_index, job.get("audioPlaylistUrl") or None)
+        if not parsed:
+            return False
+        pick, v_pl, a_pl = parsed
+        v_segs = v_pl.get("segments") or []
+        if not v_segs:
+            return False
+        checks = [v_segs[0], v_segs[len(v_segs) // 2]]
+        if a_pl and a_pl.get("segments"):
+            checks.append(a_pl["segments"][0])
+        for seg_url in checks:
+            status, clen, data = _http_get_keepalive(seg_url, timeout=25)
+            if status != 200 or not data:
+                return False
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            _drop_keepalive()
+        except Exception:
+            pass
+
+
 def download_hls(job, workdir):
     out = os.path.join(workdir, "source.mp4")
     set_status(job, f"⬇️ Скачиваю поток: <b>{esc((job.get('title') or '')[:150])}</b>…")
@@ -881,15 +915,22 @@ def download_hls(job, workdir):
     direct_url = job.get("directUrl") or None
     mh = int(job.get("maxHeight") or 0)
 
-    # The bot's proxy (url) is tried first: the CDN rejects full segment requests from cloud
-    # runners (interkh HTTP 410), so directUrl is only a fallback. Parallel segment download
-    # comes before any single-stream ffmpeg attempt, so a stalled ffmpeg can't pin the job at 3%.
+    # Direct CDN first when a 3-request probe succeeds (0 traffic through the bot's Vercel proxy);
+    # otherwise the proxy goes first and direct stays as a fallback. Parallel segment download
+    # always precedes single-stream ffmpeg so a stalled ffmpeg can't pin the job at 3%.
     parallel_attempts = []
     ffmpeg_attempts = []
+    direct_ok = False
+    if direct_url:
+        direct_ok = _hls_probe_direct(job, direct_url, mh)
+        log("hls direct probe:", "ok" if direct_ok else "failed")
+    if direct_ok:
+        parallel_attempts.append(("direct", direct_url, mh, None))
+        ffmpeg_attempts.append(("direct", direct_url, mh))
     if proxy_url:
         parallel_attempts.append(("proxy", proxy_url, 0, (16, 8)))
         ffmpeg_attempts.append(("proxy", proxy_url, 0))
-    if direct_url:
+    if direct_url and not direct_ok:
         parallel_attempts.append(("direct", direct_url, mh, None))
         ffmpeg_attempts.append(("direct", direct_url, mh))
 
