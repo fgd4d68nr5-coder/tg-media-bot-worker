@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.4"
+VERSION = "5.5"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1323,6 +1323,62 @@ def resolve_youtube_ytdlp(job):
     }
 
 
+def resolve_youtube_app(job):
+    """Resolve YouTube via the Vercel app (Innertube/youtubei.js) when the runner IP is bot-checked."""
+    vid = job.get("videoId") or ""
+    if not re.match(r"^[A-Za-z0-9_-]{11}$", vid):
+        return None
+    want = str(job.get("quality") or "720")
+    try:
+        resp = app_api("yt_resolve", {"videoId": vid}, timeout=42)
+    except Exception as e:
+        log("app yt_resolve failed:", str(e)[:140])
+        return None
+    if not resp or not resp.get("ok"):
+        log("app yt_resolve empty:", str((resp or {}).get("error") or "no response")[:140])
+        return None
+    adaptive = resp.get("adaptiveFormats") or []
+    client = str(resp.get("client") or "?")
+    data = {"title": resp.get("title"), "adaptiveFormats": adaptive}
+    audio_only, pv, pa = _pick_inv_formats(
+        data, want, CFG["APP_URL"], MT_PROTO_LIMIT if want != "mp3" else None
+    )
+    if audio_only:
+        if not pa:
+            log("app innertube: no audio format", client)
+            return None
+        log("resolved via app innertube: audio", client, "size", pa.get("size"))
+        return {
+            "audio_only": True,
+            "title": resp.get("title"),
+            "audio_url": pa["url"],
+            "audio_size": pa.get("size"),
+        }
+    if not pv or not pa:
+        log("app innertube: no usable formats", client, "count", len(adaptive))
+        return None
+    if pv.get("too_big"):
+        raise RuntimeError(
+            f"видео {want}p ({max(1, (pv.get('size') or 0) // 1048576)} МБ + аудио) больше лимита Telegram 2 ГБ — выбери качество пониже"
+        )
+    ok_v, det_v = _range_probe(pv["url"])
+    ok_a, det_a = _range_probe(pa["url"])
+    if not ok_v or not ok_a:
+        log("app innertube urls failed probe (video:", det_v, ", audio:", det_a, ") client", client)
+        return None
+    log("resolved via app innertube:", pv.get("h"), "p client", client,
+        "vsize", pv.get("size"), "asize", pa.get("size"))
+    return {
+        "audio_only": False,
+        "title": resp.get("title"),
+        "height": pv["h"],
+        "video_url": pv["url"],
+        "video_size": pv.get("size"),
+        "audio_url": pa["url"],
+        "audio_size": pa.get("size"),
+    }
+
+
 def resolve_youtube(job, allow_direct=True):
     try:
         yt = resolve_youtube_ytdlp(job)
@@ -1333,6 +1389,15 @@ def resolve_youtube(job, allow_direct=True):
         raise
     except Exception as e:
         log("yt-dlp resolve failed:", str(e)[:140])
+    try:
+        app_yt = resolve_youtube_app(job)
+        if app_yt:
+            log("resolved via app innertube:", (app_yt.get("height") or "audio"), (app_yt.get("title") or "")[:60])
+            return app_yt
+    except RuntimeError:
+        raise
+    except Exception as e:
+        log("app youtube resolve failed:", str(e)[:140])
     bases = [b.strip().rstrip("/") for b in CFG["INVIDIOUS_API_URLS"].split(",") if b.strip()]
     vid = job.get("videoId") or ""
     want = str(job.get("quality") or "720")
