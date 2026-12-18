@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.5"
+VERSION = "5.8"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -81,7 +81,7 @@ def load_config():
         "BOT_TOKEN": os.environ.get("BOT_TOKEN", ""),
         "TG_API_ID": os.environ.get("TG_API_ID", ""),
         "TG_API_HASH": os.environ.get("TG_API_HASH", ""),
-        "INVIDIOUS_API_URLS": os.environ.get("INVIDIOUS_API_URLS", "https://yt.chocolatemoo53.com"),
+        "INVIDIOUS_API_URLS": os.environ.get("INVIDIOUS_API_URLS", "https://yt.chocolatemoo53.com,https://invidious.darkness.services"),
         "FFMPEG": os.environ.get("FFMPEG", "ffmpeg"),
         "FFPROBE": os.environ.get("FFPROBE", "ffprobe"),
     }
@@ -512,6 +512,147 @@ def http_download_parallel(url, dest, size=None, on_bytes=None, threads=8):
         return http_download(url, dest, on_bytes)
     if on_bytes:
         on_bytes(size, size)
+    return dest
+
+
+def _swap_url_host(url, host):
+    u = urllib.parse.urlsplit(url)
+    netloc = host
+    try:
+        if u.port:
+            netloc = f"{host}:{u.port}"
+    except ValueError:
+        pass
+    return urllib.parse.urlunsplit((u.scheme, netloc, u.path, u.query, u.fragment))
+
+
+def invidious_mirror_urls(url):
+    """Invidious' local proxy URLs also answer on its companion hosts (yt-comp1..6) -
+    each with its own egress IP, so parallel chunks can spread across them."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = (u.hostname or "").lower()
+        if host == "yt.chocolatemoo53.com":
+            hosts = [host] + [f"yt-comp{i}.chocolatemoo53.com" for i in range(1, 7)]
+            return [_swap_url_host(url, h) for h in hosts]
+    except Exception:
+        pass
+    return [url]
+
+
+def http_download_hosts(urls, dest, size=None, on_bytes=None, threads=16, chunk_size=4 * 1024 * 1024):
+    """Parallel chunked HTTP Range download spread across mirror hosts.
+    Unlike http_download_parallel (one big range per thread), chunks are pulled from a shared
+    queue and retries rotate to another host, so a slow/broken mirror can't stall the file."""
+    if isinstance(urls, str):
+        urls = [urls]
+    urls = [u for u in urls if u]
+    if not urls:
+        raise RuntimeError("no download urls")
+    if threads <= 1 or (size and size < 2 * 1024 * 1024):
+        return http_download(urls[0], dest, on_bytes)
+
+    probe_err = None
+    got_size = 0
+    for u in urls:
+        try:
+            req = urllib.request.Request(u, headers={"User-Agent": HLS_UA, "Range": "bytes=0-1"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                cr = r.headers.get("Content-Range") or ""
+                mm = re.search(r"/(\d+)", cr)
+                if r.status == 206 and mm:
+                    got_size = int(mm.group(1))
+                    break
+                probe_err = f"HTTP {r.status}"
+        except Exception as e:
+            probe_err = f"{type(e).__name__}: {str(e)[:80]}"
+    if not got_size:
+        if size and size > 0:
+            log("multi-host probe failed, single stream:", str(probe_err)[:100])
+            return http_download(urls[0], dest, on_bytes)
+        raise RuntimeError(f"probe failed: {probe_err}")
+    size = got_size
+
+    with open(dest, "wb") as f:
+        f.truncate(size)
+
+    def make_chunks(cs):
+        out = []
+        s0 = 0
+        while s0 < size:
+            out.append((s0, min(size - 1, s0 + cs - 1)))
+            s0 += cs
+        return out
+
+    chunks = make_chunks(chunk_size)
+    workers = min(threads, len(chunks))
+    if len(chunks) < threads:
+        cs = max(262144, (size + threads - 1) // threads)
+        chunks = make_chunks(cs)
+        workers = min(threads, len(chunks))
+
+    lock = threading.Lock()
+    state = {"next": 0, "done": 0, "last": 0.0}
+    abort = threading.Event()
+    errors = []
+
+    def report(force=False):
+        if not on_bytes:
+            return
+        now = time.time()
+        with lock:
+            if not force and now - state["last"] < 3:
+                return
+            state["last"] = now
+            done = min(state["done"], size)
+        on_bytes(done, size)
+
+    def run_worker():
+        while not abort.is_set():
+            with lock:
+                idx = state["next"]
+                if idx >= len(chunks):
+                    return
+                state["next"] = idx + 1
+            st, en = chunks[idx]
+            last_err = None
+            for attempt in range(6):
+                if abort.is_set():
+                    return
+                url = urls[(idx + attempt) % len(urls)]
+                got = [0]
+
+                def on_chunk(n, _got=got):
+                    with lock:
+                        _got[0] += n
+                        state["done"] += n
+                    report()
+
+                try:
+                    _range_download(url, dest, st, en, on_chunk=on_chunk, should_stop=abort.is_set)
+                    break
+                except Exception as e:
+                    last_err = e
+                    with lock:
+                        state["done"] -= got[0]
+                    if abort.is_set():
+                        return
+                    if attempt < 5:
+                        time.sleep(0.5 + attempt * 0.5)
+            else:
+                with lock:
+                    errors.append(f"{st}-{en}: {str(last_err)[:160]}")
+                abort.set()
+                return
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(run_worker) for _ in range(workers)]
+        for fut in futs:
+            fut.result()
+
+    if errors:
+        raise RuntimeError("multi-host range failed: " + errors[0])
+    report(True)
     return dest
 
 
@@ -1323,62 +1464,6 @@ def resolve_youtube_ytdlp(job):
     }
 
 
-def resolve_youtube_app(job):
-    """Resolve YouTube via the Vercel app (Innertube/youtubei.js) when the runner IP is bot-checked."""
-    vid = job.get("videoId") or ""
-    if not re.match(r"^[A-Za-z0-9_-]{11}$", vid):
-        return None
-    want = str(job.get("quality") or "720")
-    try:
-        resp = app_api("yt_resolve", {"videoId": vid}, timeout=42)
-    except Exception as e:
-        log("app yt_resolve failed:", str(e)[:140])
-        return None
-    if not resp or not resp.get("ok"):
-        log("app yt_resolve empty:", str((resp or {}).get("error") or "no response")[:140])
-        return None
-    adaptive = resp.get("adaptiveFormats") or []
-    client = str(resp.get("client") or "?")
-    data = {"title": resp.get("title"), "adaptiveFormats": adaptive}
-    audio_only, pv, pa = _pick_inv_formats(
-        data, want, CFG["APP_URL"], MT_PROTO_LIMIT if want != "mp3" else None
-    )
-    if audio_only:
-        if not pa:
-            log("app innertube: no audio format", client)
-            return None
-        log("resolved via app innertube: audio", client, "size", pa.get("size"))
-        return {
-            "audio_only": True,
-            "title": resp.get("title"),
-            "audio_url": pa["url"],
-            "audio_size": pa.get("size"),
-        }
-    if not pv or not pa:
-        log("app innertube: no usable formats", client, "count", len(adaptive))
-        return None
-    if pv.get("too_big"):
-        raise RuntimeError(
-            f"видео {want}p ({max(1, (pv.get('size') or 0) // 1048576)} МБ + аудио) больше лимита Telegram 2 ГБ — выбери качество пониже"
-        )
-    ok_v, det_v = _range_probe(pv["url"])
-    ok_a, det_a = _range_probe(pa["url"])
-    if not ok_v or not ok_a:
-        log("app innertube urls failed probe (video:", det_v, ", audio:", det_a, ") client", client)
-        return None
-    log("resolved via app innertube:", pv.get("h"), "p client", client,
-        "vsize", pv.get("size"), "asize", pa.get("size"))
-    return {
-        "audio_only": False,
-        "title": resp.get("title"),
-        "height": pv["h"],
-        "video_url": pv["url"],
-        "video_size": pv.get("size"),
-        "audio_url": pa["url"],
-        "audio_size": pa.get("size"),
-    }
-
-
 def resolve_youtube(job, allow_direct=True):
     try:
         yt = resolve_youtube_ytdlp(job)
@@ -1389,21 +1474,14 @@ def resolve_youtube(job, allow_direct=True):
         raise
     except Exception as e:
         log("yt-dlp resolve failed:", str(e)[:140])
-    try:
-        app_yt = resolve_youtube_app(job)
-        if app_yt:
-            log("resolved via app innertube:", (app_yt.get("height") or "audio"), (app_yt.get("title") or "")[:60])
-            return app_yt
-    except RuntimeError:
-        raise
-    except Exception as e:
-        log("app youtube resolve failed:", str(e)[:140])
     bases = [b.strip().rstrip("/") for b in CFG["INVIDIOUS_API_URLS"].split(",") if b.strip()]
     vid = job.get("videoId") or ""
     want = str(job.get("quality") or "720")
     last_err = None
 
     for base in bases:
+        if base != bases[0]:
+            log("trying invidious base:", base)
         try:
             path_vid = urllib.parse.quote(str(vid), safe="")
             local_data = _inv_get(base, path_vid, True)
@@ -1484,10 +1562,10 @@ def download_youtube(job, workdir):
 
             if info.get("audio_only"):
                 set_progress(job, 3, "audio")
-                http_download_parallel(
-                    info["audio_url"], apath, info.get("audio_size"),
+                http_download_hosts(
+                    invidious_mirror_urls(info["audio_url"]), apath, info.get("audio_size"),
                     lambda g, t: set_status(job, f"⬇️ Аудио… {g // 1048576} МБ"),
-                    threads=4,
+                    threads=6,
                 )
                 if os.path.getsize(apath) <= 0:
                     raise RuntimeError("пустой аудиофайл")
@@ -1506,7 +1584,10 @@ def download_youtube(job, workdir):
                     if total > 0:
                         set_progress(job, 5 + int(g * 65 / total), "video")
 
-                http_download_parallel(info["video_url"], vpath, v_size, v_prog, threads=12)
+                v_urls = invidious_mirror_urls(info["video_url"])
+                if len(v_urls) > 1:
+                    log(f"video download via {len(v_urls)} invidious hosts, threads=16")
+                http_download_hosts(v_urls, vpath, v_size, v_prog, threads=16)
                 video_done = True
                 log(f"video downloaded in {time.time() - t0:.1f}s", os.path.getsize(vpath), "bytes")
             else:
@@ -1526,7 +1607,7 @@ def download_youtube(job, workdir):
 
                 t_a = time.time()
                 log("audio source host:", urllib.parse.urlsplit(info["audio_url"]).netloc, "size", a_size)
-                http_download_parallel(info["audio_url"], apath, a_size, a_prog, threads=6)
+                http_download_hosts(invidious_mirror_urls(info["audio_url"]), apath, a_size, a_prog, threads=8)
                 log(f"audio downloaded in {time.time() - t_a:.1f}s", os.path.getsize(apath), "bytes")
                 audio_done = True
             set_status(job, "🔗 Собираю видео…")
