@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.11"
+VERSION = "5.12"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1812,8 +1812,11 @@ def upload_mtproto(job, path, audio_only, title):
 
             # Extra connections on the same saved session: Telegram allows several
             # parallel connections per auth key (official clients upload this way).
-            if UPLOAD_CONNS > 1:
-                for _ in range(UPLOAD_CONNS - 1):
+            want_conns = UPLOAD_CONNS
+            if size >= 150 * 1024 * 1024:
+                want_conns = max(want_conns, 8)  # upload concurrency benchmark needs up to 8 connections
+            if want_conns > 1:
+                for _ in range(want_conns - 1):
                     try:
                         extra_clients.append(make_client(StringSession(sess_str)))
                     except Exception as e:
@@ -1831,6 +1834,7 @@ def upload_mtproto(job, path, audio_only, title):
             log(f"upload connections: {len(conns)}")
 
             state = {"done": 0}
+            abort = asyncio.Event()
 
             async def progress():
                 while state["done"] < size:
@@ -1847,68 +1851,127 @@ def upload_mtproto(job, path, audio_only, title):
                         abort.set()
                         return
 
+            def make_uploader(conn, part_queue, fid, total_parts, big_flag, stop_ev, on_done, errs, quiet=False):
+                async def uploader():
+                    f = open(path, "rb")
+                    try:
+                        while not stop_ev.is_set():
+                            try:
+                                idx = part_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                return
+                            f.seek(idx * part_size)
+                            data = f.read(part_size)
+                            ok = False
+                            attempt = 0
+                            floods = 0
+                            while attempt < 4 and floods < 4 and not stop_ev.is_set():
+                                try:
+                                    if big_flag:
+                                        res = await conn(SaveBigFilePartRequest(fid, idx, total_parts, data))
+                                    else:
+                                        res = await conn(SaveFilePartRequest(fid, idx, data))
+                                    if not res:
+                                        raise RuntimeError("part rejected by server")
+                                    on_done(len(data))
+                                    ok = True
+                                    break
+                                except tg_errors.FloodWaitError as e:
+                                    floods += 1
+                                    wait = min(int(getattr(e, "seconds", 5)) + 1, 180)
+                                    log("part", idx, "flood wait", wait)
+                                    await asyncio.sleep(wait)
+                                except Exception as e:
+                                    attempt += 1
+                                    if not quiet:
+                                        log("part", idx, "retry:", type(e).__name__, str(e)[:110])
+                                    if conn is not client and not conn.is_connected():
+                                        try:
+                                            await conn.connect()
+                                            log("upload conn reconnected")
+                                        except Exception as re:
+                                            log("upload conn reconnect failed:", str(re)[:100])
+                                    if attempt < 4:
+                                        await asyncio.sleep(1 + attempt)
+                            if not ok:
+                                errs.append(idx)
+                                stop_ev.set()
+                                return
+                    finally:
+                        f.close()
+                return uploader
+
+            async def bench_upload(conns_subset, n_tasks, label):
+                bench_parts = min(32, max(1, parts))
+                fid_b = random.randrange(1, 2 ** 63)
+                stop_b = asyncio.Event()
+                errs_b = []
+                done_b = [0]
+                q_b = asyncio.Queue()
+                for i in range(bench_parts):
+                    q_b.put_nowait(i)
+
+                def on_b(n):
+                    done_b[0] += n
+
+                tb = time.time()
+                tasks_b = [
+                    asyncio.create_task(
+                        make_uploader(conns_subset[i % len(conns_subset)], q_b, fid_b, bench_parts, True,
+                                      stop_b, on_b, errs_b, quiet=True)()
+                    )
+                    for i in range(min(n_tasks, bench_parts))
+                ]
+                await asyncio.gather(*tasks_b)
+                dt = max(0.05, time.time() - tb)
+                if errs_b or done_b[0] <= 0:
+                    log(f"upload bench {label}: FAILED ({len(errs_b)} errs) in {dt:.1f}s")
+                    return 0.0
+                mbps = done_b[0] / 1048576 / dt
+                log(f"upload bench {label}: {mbps:.1f} MB/s ({done_b[0] // 1048576} MB in {dt:.1f}s)")
+                return mbps
+
+            chosen_conns = len(conns)
+            chosen_parallel = max(UPLOAD_PARALLEL, len(conns))
+            if size >= 150 * 1024 * 1024 and len(conns) >= 2:
+                candidates = [(4, 12), (4, 24), (8, 24), (8, 48)]
+                seen = set()
+                best_score = -1.0
+                best_pair = (chosen_conns, chosen_parallel)
+                for c, p in candidates:
+                    c = min(c, len(conns))
+                    p = min(p, 64)
+                    key = (c, p)
+                    if c < 1 or key in seen:
+                        continue
+                    seen.add(key)
+                    score = await bench_upload(conns[:c], p, f"{c}c/{p}p")
+                    if score > best_score:
+                        best_score = score
+                        best_pair = (c, p)
+                    await asyncio.sleep(0.25)
+                chosen_conns, chosen_parallel = best_pair
+                log(f"upload chooses: {chosen_conns} conns, {chosen_parallel} parallel (bench {best_score:.1f} MB/s)")
+
             q = asyncio.Queue()
             for i in range(parts):
                 q.put_nowait(i)
-            abort = asyncio.Event()
             errors_list = []
 
-            async def uploader(conn):
-                f = open(path, "rb")
-                try:
-                    while not abort.is_set():
-                        try:
-                            idx = q.get_nowait()
-                        except asyncio.QueueEmpty:
-                            return
-                        f.seek(idx * part_size)
-                        data = f.read(part_size)
-                        ok = False
-                        attempt = 0
-                        floods = 0
-                        while attempt < 4 and floods < 4 and not abort.is_set():
-                            try:
-                                if is_big:
-                                    res = await conn(SaveBigFilePartRequest(file_id, idx, parts, data))
-                                else:
-                                    res = await conn(SaveFilePartRequest(file_id, idx, data))
-                                if not res:
-                                    raise RuntimeError("part rejected by server")
-                                state["done"] += len(data)
-                                ok = True
-                                break
-                            except tg_errors.FloodWaitError as e:
-                                floods += 1
-                                wait = min(int(getattr(e, "seconds", 5)) + 1, 180)
-                                log("part", idx, "flood wait", wait)
-                                await asyncio.sleep(wait)
-                            except Exception as e:
-                                attempt += 1
-                                log("part", idx, "retry:", type(e).__name__, str(e)[:110])
-                                if conn is not client and not conn.is_connected():
-                                    try:
-                                        await conn.connect()
-                                        log("upload conn reconnected")
-                                    except Exception as re:
-                                        log("upload conn reconnect failed:", str(re)[:100])
-                                if attempt < 4:
-                                    await asyncio.sleep(1 + attempt)
-                        if not ok:
-                            errors_list.append(idx)
-                            abort.set()
-                            return
-                finally:
-                    f.close()
+            def on_real_done(n):
+                state["done"] += n
 
             t0 = time.time()
             pt = asyncio.create_task(progress())
-            if len(conns) > 1:
-                # combine several TCP connections with pipelining: spread UPLOAD_PARALLEL
-                # concurrent part requests round-robin over the connections
-                n_tasks = max(UPLOAD_PARALLEL, len(conns))
-                tasks = [asyncio.create_task(uploader(conns[i % len(conns)])) for i in range(min(n_tasks, parts))]
-            else:
-                tasks = [asyncio.create_task(uploader(client)) for _ in range(max(1, min(UPLOAD_PARALLEL, parts)))]
+            n_tasks = max(1, min(chosen_parallel, parts))
+            use_conns = conns[:max(1, min(chosen_conns, len(conns)))]
+            tasks = [
+                asyncio.create_task(
+                    make_uploader(use_conns[i % len(use_conns)], q, file_id, parts, is_big,
+                                  abort, on_real_done, errors_list)()
+                )
+                for i in range(n_tasks)
+            ]
             try:
                 await asyncio.gather(*tasks)
             finally:
