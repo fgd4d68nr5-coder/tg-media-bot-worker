@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.3"
+VERSION = "5.4"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1181,14 +1181,21 @@ def _pick_inv_formats(data, want, base, max_bytes=None):
     return False, pick_v, pick_a
 
 
-def _range_ok(url):
+def _range_probe(url, timeout=12):
+    """Returns (ok, detail) where detail is the HTTP status or a short error."""
     try:
         req = urllib.request.Request(url, headers={"User-Agent": HLS_UA, "Range": "bytes=0-1023"})
-        with urllib.request.urlopen(req, timeout=12) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             r.read(32)
-            return r.status in (200, 206)
-    except Exception:
-        return False
+            return r.status in (200, 206), f"HTTP {r.status}"
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code}"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {str(e)[:60]}"
+
+
+def _range_ok(url):
+    return _range_probe(url)[0]
 
 
 def ensure_ytdlp():
@@ -1230,7 +1237,9 @@ def _ytdlp_extract(url):
             "skip_download": True,
             "noplaylist": True,
             "socket_timeout": 30,
-            "extractor_args": {"youtube": {"player_client": ["android_vr", "web_safari", "tv"]}},
+            "extractor_args": {
+                "youtube": {"player_client": ["android_vr", "tv", "ios", "mweb", "web_embedded", "web_safari"]}
+            },
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
             return ydl.extract_info(url, download=False)
@@ -1365,11 +1374,18 @@ def resolve_youtube(job, allow_direct=True):
                 try:
                     direct_data = _inv_get(base, path_vid, False)
                     _, dv, da = _pick_inv_formats(direct_data, want, base, MT_PROTO_LIMIT if want != "mp3" else None)
-                    if dv and da and not dv.get("too_big") and _range_ok(dv["url"]) and _range_ok(da["url"]):
-                        v_url, a_url = dv["url"], da["url"]
-                        v_size = dv.get("size") or v_size
-                        a_size = da.get("size") or a_size
-                        log("using direct googlevideo urls")
+                    if dv and da and not dv.get("too_big"):
+                        ok_v, det_v = _range_probe(dv["url"])
+                        ok_a, det_a = _range_probe(da["url"])
+                        if ok_v and ok_a:
+                            v_url, a_url = dv["url"], da["url"]
+                            v_size = dv.get("size") or v_size
+                            a_size = da.get("size") or a_size
+                            log("using direct googlevideo urls")
+                        else:
+                            log("direct probe failed (video:", det_v, ", audio:", det_a, ") -> using invidious local")
+                    else:
+                        log("direct formats unavailable:", bool(dv), bool(da), "too_big" if dv else "")
                 except Exception as e:
                     log("direct url probe failed:", str(e)[:140])
 
@@ -1443,7 +1459,10 @@ def download_youtube(job, workdir):
                     if total > 0:
                         set_progress(job, 70 + int(g * 12 / total), "audio")
 
+                t_a = time.time()
+                log("audio source host:", urllib.parse.urlsplit(info["audio_url"]).netloc, "size", a_size)
                 http_download_parallel(info["audio_url"], apath, a_size, a_prog, threads=6)
+                log(f"audio downloaded in {time.time() - t_a:.1f}s", os.path.getsize(apath), "bytes")
                 audio_done = True
             set_status(job, "🔗 Собираю видео…")
             set_progress(job, 84, "remux")
