@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.9"
+VERSION = "5.10"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -615,31 +615,47 @@ def http_download_hosts(urls, dest, size=None, on_bytes=None, threads=16, chunk_
                     return
                 state["next"] = idx + 1
             st, en = chunks[idx]
+            cur = st
             last_err = None
-            for attempt in range(6):
-                if abort.is_set():
-                    return
-                url = urls[(idx + attempt) % len(urls)]
-                got = [0]
+            hard_fails = 0
+            rotations = 0
+            while cur <= en and not abort.is_set():
+                url = urls[(idx + rotations) % len(urls)]
+                t_conn = time.time()
+                moved = [0]
+                need = en - cur + 1
 
-                def on_chunk(n, _got=got):
+                def on_chunk(n, _m=moved, _need=need, _t0=t_conn):
                     with lock:
-                        _got[0] += n
+                        _m[0] += n
                         state["done"] += n
                     report()
+                    # A connection that bursts and then gets throttled to a crawl must not
+                    # stall the tail: abort it and resume the rest of the 4 MB chunk elsewhere.
+                    if time.time() - _t0 > 24 and _m[0] < _need:
+                        raise RuntimeError("chunk slowed down, rotating host")
 
                 try:
-                    _range_download(url, dest, st, en, on_chunk=on_chunk, should_stop=abort.is_set)
+                    _range_download(
+                        url, dest, cur, en,
+                        on_chunk=on_chunk, timeout=22, should_stop=abort.is_set,
+                    )
+                    cur = en + 1
                     break
                 except Exception as e:
-                    last_err = e
-                    with lock:
-                        state["done"] -= got[0]
                     if abort.is_set():
                         return
-                    if attempt < 5:
-                        time.sleep(0.5 + attempt * 0.5)
-            else:
+                    last_err = e
+                    cur += moved[0]  # keep bytes already written, resume remaining range
+                    if cur > en:
+                        break
+                    rotations += 1
+                    if moved[0] <= 0:
+                        hard_fails += 1
+                    if hard_fails >= 8 or rotations > 12:
+                        break
+                    time.sleep(min(1.2, 0.2 + hard_fails * 0.2))
+            if cur <= en:
                 with lock:
                     errors.append(f"{st}-{en}: {str(last_err)[:160]}")
                 abort.set()
