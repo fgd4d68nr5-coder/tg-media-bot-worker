@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.8"
+VERSION = "5.9"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1475,6 +1475,9 @@ def resolve_youtube(job, allow_direct=True):
     except Exception as e:
         log("yt-dlp resolve failed:", str(e)[:140])
     bases = [b.strip().rstrip("/") for b in CFG["INVIDIOUS_API_URLS"].split(",") if b.strip()]
+    for extra in ("https://yt.chocolatemoo53.com", "https://invidious.darkness.services"):
+        if extra not in bases:
+            bases.append(extra)
     vid = job.get("videoId") or ""
     want = str(job.get("quality") or "720")
     last_err = None
