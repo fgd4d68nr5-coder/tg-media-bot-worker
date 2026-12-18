@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.13"
+VERSION = "5.14"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1813,21 +1813,23 @@ def upload_mtproto(job, path, audio_only, title):
             # Extra connections on the same saved session: Telegram allows several
             # parallel connections per auth key (official clients upload this way).
             want_conns = UPLOAD_CONNS
+            if size >= 100 * 1024 * 1024:
+                want_conns = max(want_conns, 6)  # probe whether 6 connections scale better than 4
             if want_conns > 1:
                 for _ in range(want_conns - 1):
+                    c = None
                     try:
-                        extra_clients.append(make_client(StringSession(sess_str)))
+                        c = make_client(StringSession(sess_str))
+                        await asyncio.wait_for(c.connect(), timeout=20)
+                        extra_clients.append(c)
+                        await asyncio.sleep(0.15)
                     except Exception as e:
-                        log("extra upload conn create failed:", repr(e)[:100])
-                if extra_clients:
-                    results = await asyncio.gather(*[c.connect() for c in extra_clients], return_exceptions=True)
-                    alive = []
-                    for c, r in zip(extra_clients, results):
-                        if isinstance(r, Exception) or not c.is_connected():
-                            log("extra upload conn failed:", str(r)[:100])
-                        else:
-                            alive.append(c)
-                    extra_clients[:] = alive
+                        log("extra upload conn failed:", type(e).__name__, str(e)[:90])
+                        if c is not None:
+                            try:
+                                await c.disconnect()
+                            except Exception:
+                                pass
             conns = [client] + extra_clients
             log(f"upload connections: {len(conns)}")
 
@@ -1900,7 +1902,7 @@ def upload_mtproto(job, path, audio_only, title):
                 return uploader
 
             async def bench_upload(conns_subset, n_tasks, label):
-                bench_parts = min(32, max(1, parts))
+                bench_parts = min(64, max(1, parts))
                 fid_b = random.randrange(1, 2 ** 63)
                 stop_b = asyncio.Event()
                 errs_b = []
@@ -1920,7 +1922,17 @@ def upload_mtproto(job, path, audio_only, title):
                     )
                     for i in range(min(n_tasks, bench_parts))
                 ]
-                await asyncio.gather(*tasks_b)
+                try:
+                    await asyncio.wait_for(asyncio.gather(*tasks_b), timeout=25)
+                except (asyncio.TimeoutError, TimeoutError):
+                    stop_b.set()
+                    for t in tasks_b:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks_b, return_exceptions=True)
+                    dt = max(0.05, time.time() - tb)
+                    log(f"upload bench {label}: TIMEOUT {dt:.1f}s ({done_b[0] // 1048576} MB)")
+                    return 0.0
                 dt = max(0.05, time.time() - tb)
                 if errs_b or done_b[0] <= 0:
                     log(f"upload bench {label}: FAILED ({len(errs_b)} errs) in {dt:.1f}s")
@@ -1931,8 +1943,8 @@ def upload_mtproto(job, path, audio_only, title):
 
             chosen_conns = len(conns)
             chosen_parallel = max(UPLOAD_PARALLEL, len(conns))
-            if size >= 150 * 1024 * 1024 and len(conns) >= 2:
-                candidates = [(4, 12), (4, 24), (4, 36), (4, 48)]
+            if size >= 100 * 1024 * 1024 and len(conns) >= 2:
+                candidates = [(4, 12), (6, 18), (6, 24)]
                 seen = set()
                 best_score = -1.0
                 best_pair = (chosen_conns, chosen_parallel)
