@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.12"
+VERSION = "5.13"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1813,8 +1813,6 @@ def upload_mtproto(job, path, audio_only, title):
             # Extra connections on the same saved session: Telegram allows several
             # parallel connections per auth key (official clients upload this way).
             want_conns = UPLOAD_CONNS
-            if size >= 150 * 1024 * 1024:
-                want_conns = max(want_conns, 8)  # upload concurrency benchmark needs up to 8 connections
             if want_conns > 1:
                 for _ in range(want_conns - 1):
                     try:
@@ -1934,7 +1932,7 @@ def upload_mtproto(job, path, audio_only, title):
             chosen_conns = len(conns)
             chosen_parallel = max(UPLOAD_PARALLEL, len(conns))
             if size >= 150 * 1024 * 1024 and len(conns) >= 2:
-                candidates = [(4, 12), (4, 24), (8, 24), (8, 48)]
+                candidates = [(4, 12), (4, 24), (4, 36), (4, 48)]
                 seen = set()
                 best_score = -1.0
                 best_pair = (chosen_conns, chosen_parallel)
