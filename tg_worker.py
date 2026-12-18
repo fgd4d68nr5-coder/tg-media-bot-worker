@@ -44,7 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "5.10"
+VERSION = "5.11"
 # interkh CDN binds HLS tokens to the User-Agent that fetched the lordfilm embed (DESKTOP_UA in the app)
 HLS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -1264,14 +1264,29 @@ def download_hls(job, workdir):
 # YouTube (Invidious)
 # ---------------------------------------------------------------------------
 
-def _inv_get(base, vid, local):
+def _inv_get_via_app(base, vid, local):
+    resp = app_api("inv_get", {"base": base, "videoId": vid, "local": bool(local)}, timeout=35)
+    if not resp or not resp.get("ok"):
+        raise ConnectionError(f"Invidious(app): {str((resp or {}).get('error') or 'no response')[:140]}")
+    data = resp.get("data")
+    if not isinstance(data, dict) or not data:
+        raise ConnectionError("Invidious(app): empty response")
+    return data
+
+
+def _inv_get(base, vid, local, timeout=10):
     q = "?local=true" if local else ""
     req = urllib.request.Request(
         f"{base}/api/v1/videos/{vid}{q}",
         headers={"User-Agent": HLS_UA, "Accept": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=40) as r:
-        return json.loads(r.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        code = getattr(e, "code", 0)
+        log("invidious direct failed:", (f"HTTP {code}" if code else type(e).__name__), "-> via app proxy")
+        return _inv_get_via_app(base, vid, local)
 
 
 def _pi(v, default=0):
@@ -1503,7 +1518,7 @@ def resolve_youtube(job, allow_direct=True):
             log("trying invidious base:", base)
         try:
             path_vid = urllib.parse.quote(str(vid), safe="")
-            local_data = _inv_get(base, path_vid, True)
+            local_data = _inv_get(base, path_vid, True, timeout=(10 if base == bases[0] else 5))
             if not local_data or local_data.get("error"):
                 last_err = (local_data or {}).get("error") or "empty response"
                 continue
@@ -1532,7 +1547,7 @@ def resolve_youtube(job, allow_direct=True):
             # Invidious "non-local" response points at googlevideo CDN directly.
             # Use it only if BOTH video and audio URLs answer Range from this runner;
             # otherwise stay on the Invidious host (local) URLs for both.
-            if allow_direct:
+            if allow_direct and base == bases[0]:
                 try:
                     direct_data = _inv_get(base, path_vid, False)
                     _, dv, da = _pick_inv_formats(direct_data, want, base, MT_PROTO_LIMIT if want != "mp3" else None)
